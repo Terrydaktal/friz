@@ -7,6 +7,8 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 - Case-insensitive, multi-term substring matching.
 - Query is split by whitespace; each term must be present for a line to match.
 - Progressive ingestion of large inputs in `20,000`-line chunks.
+- Optional `--source` mode that launches a command and reads its stdout.
+- Optional live source reloads that replace candidates while the picker is open.
 - Parallel search across chunks with `rayon`.
 - In-place terminal rendering with both default and `--reverse` layouts.
 - `jemalloc` as global allocator for high-churn workloads.
@@ -43,12 +45,20 @@ cp target/release/friz ~/.local/bin/friz
 ```bash
 find . -type f | friz
 find . -maxdepth 4 | friz --reverse --height 40% --header="Select path"
+unearth --index-refresh /mnt/data
+friz --reverse --header="Select path" --source unearth --index "*" -d -H --color=never /mnt/data
+friz --reverse --refresh-source-once --header="Select path" --source unearth --index "*" -d -H --color=never /mnt/data
+friz --reverse --live-source --header="Select path" --source unearth --index "*" -d -H --color=never /mnt/data
 ```
 
 ## CLI Options
 - `--reverse`: top-down layout (prompt first, results below).
 - `--height <N>` or `--height=<N>`: list height as percent of terminal height (`40` and `40%` are both accepted).
 - `--header=<text>`: optional header line.
+- `--live-source`: re-run `--source` every 5 seconds and replace the candidate list.
+- `--refresh-source-once`: run one immediate source refresh, replace the candidate list once, then stop refreshing.
+- `--source-refresh-ms <N>` or `--source-refresh-ms=<N>`: set live source reload interval.
+- `--source <command> [args...]`: launch a command and use its stdout as the candidate stream.
 
 Note: header parsing is currently `--header=<text>` form.
 
@@ -62,8 +72,8 @@ Note: header parsing is currently `--header=<text>` form.
 
 ## Pipeline Order
 1. Parse CLI flags.
-2. Open `/dev/tty` for interactive input/output while preserving piped `stdin`.
-3. Reader thread streams input lines into chunk storage.
+2. Open `/dev/tty` for interactive input/output while preserving piped `stdin` or launching `--source`.
+3. Reader thread streams source lines into chunk storage.
 4. Search thread recomputes matches when query/data versions change.
 5. Render loop updates the TUI when state version changes.
 6. On `Enter`, print selected line and clean up terminal state.
