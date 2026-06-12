@@ -9,6 +9,10 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 - Progressive ingestion of large inputs in `20,000`-line chunks.
 - Optional `--source` mode that launches a command and reads its stdout.
 - Optional live source reloads that replace candidates while the picker is open.
+- Optimized `unearth --index "*"` sources read the shared `unearth.db` directly;
+  `friz` does not create a second persistent path cache. Indexed rows are loaded
+  directory-first and published atomically, while requested source refreshes run
+  independently.
 - Parallel search across chunks with `rayon`.
 - In-place terminal rendering with both default and `--reverse` layouts.
 - `jemalloc` as global allocator for high-churn workloads.
@@ -80,6 +84,8 @@ Note: header parsing is currently `--header=<text>` form.
 
 ## Implementation Notes
 - Shared state uses fine-grained `Mutex` + `AtomicUsize` fields to reduce lock contention.
+- Optimized unearth sources use `~/.cache/unearth/index/unearth.db` (or
+  `$XDG_CACHE_HOME/unearth/index/unearth.db`) as their only persistent store.
 - Search aborts stale work using atomic query version checks.
 - Result ordering is deterministic: score then source index.
 - Rendering clears previous frame by tracked height to avoid progressive frame stacking.

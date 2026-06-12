@@ -1,8 +1,6 @@
 use rayon::prelude::*;
 use rusqlite::{params, Connection};
-use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
-use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
@@ -174,6 +172,20 @@ fn publish_source_chunk(state: &State, chunk: Vec<String>) {
     state.ui_version.fetch_add(1, Ordering::SeqCst);
 }
 
+fn replace_source_chunks(state: &State, chunks: Vec<Arc<Vec<String>>>) {
+    let total_len: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+    {
+        let mut state_chunks = state.chunks.lock().unwrap();
+        *state_chunks = chunks;
+    }
+    state.total_len.store(total_len, Ordering::SeqCst);
+    state.selection_index.store(0, Ordering::SeqCst);
+    if !state.query.lock().unwrap().is_empty() {
+        state.query_version.fetch_add(1, Ordering::SeqCst);
+    }
+    state.ui_version.fetch_add(1, Ordering::SeqCst);
+}
+
 fn stream_first_source_command(command: &[String], state: &State) -> io::Result<()> {
     let mut child = Command::new(&command[0])
         .args(&command[1..])
@@ -221,7 +233,7 @@ fn stream_first_source_command(command: &[String], state: &State) -> io::Result<
 
 #[derive(Clone)]
 struct UnearthIndexSource {
-    root: String,
+    normalized_root: String,
     hidden: bool,
     dirs_only: bool,
     files_only: bool,
@@ -282,31 +294,14 @@ fn detect_unearth_index_source(command: &[String]) -> Option<UnearthIndexSource>
         .get(1)
         .cloned()
         .unwrap_or_else(|| ".".to_string());
+    let normalized_root = normalize_index_root(&root).ok()?;
     Some(UnearthIndexSource {
-        root,
+        normalized_root,
         hidden,
         dirs_only,
         files_only,
         command_key: command.to_vec(),
     })
-}
-
-fn cache_base_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(dir).join("friz").join("sources"));
-    }
-    std::env::var("HOME").ok().map(|home| {
-        PathBuf::from(home)
-            .join(".cache")
-            .join("friz")
-            .join("sources")
-    })
-}
-
-fn source_cache_path(source: &UnearthIndexSource) -> Option<PathBuf> {
-    let mut hasher = DefaultHasher::new();
-    source.command_key.hash(&mut hasher);
-    Some(cache_base_dir()?.join(format!("{:016x}.bin", hasher.finish())))
 }
 
 fn unearth_index_db_path() -> io::Result<PathBuf> {
@@ -359,117 +354,32 @@ fn hidden_component(path: &str) -> bool {
         .any(|part| part.len() > 1 && part.starts_with('.'))
 }
 
-fn publish_chunk_and_cache(
-    state: &State,
-    cache: &mut Option<BufWriter<File>>,
-    chunk: Vec<String>,
-) -> io::Result<()> {
-    if let Some(writer) = cache.as_mut() {
-        for line in &chunk {
-            write_binary_record(writer, line)?;
-        }
-    }
-    publish_source_chunk(state, chunk);
-    Ok(())
-}
+fn read_unearth_index_direct(source: &UnearthIndexSource) -> io::Result<Vec<Arc<Vec<String>>>> {
+    let root = source.normalized_root.clone();
+    let root_prefix = index_path_prefix(&root);
+    let root_prefix_end = format!("{}0", root_prefix.trim_end_matches('/'));
+    let conn = Connection::open(unearth_index_db_path()?).map_err(io::Error::other)?;
+    let kind_filter = if source.dirs_only {
+        " AND e.kind = 1"
+    } else if source.files_only {
+        " AND e.kind = 0"
+    } else {
+        ""
+    };
+    let query = format!(
+        "SELECT d.path, s.value, e.kind
+         FROM dirs d INDEXED BY idx_dirs_path
+         CROSS JOIN entries e INDEXED BY idx_entries_dir ON e.dir_id = d.id
+         JOIN strings s ON e.name_id = s.id
+         WHERE (d.path = ?1 OR (d.path >= ?2 AND d.path < ?3)){kind_filter}"
+    );
+    let mut stmt = conn.prepare(&query).map_err(io::Error::other)?;
+    let mut rows = stmt
+        .query(params![root, root_prefix, root_prefix_end])
+        .map_err(io::Error::other)?;
 
-fn write_binary_record<W: Write>(writer: &mut W, line: &str) -> io::Result<()> {
-    let len = u32::try_from(line.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "line too long"))?;
-    writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(line.as_bytes())
-}
-
-fn read_binary_cached_chunks(path: &Path) -> io::Result<Vec<Arc<Vec<String>>>> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut chunks = Vec::new();
     let mut batch = Vec::with_capacity(CHUNK_SIZE);
-    loop {
-        let mut len_buf = [0u8; 4];
-        match reader.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(err) => return Err(err),
-        }
-        let len = u32::from_le_bytes(len_buf) as usize;
-        let mut bytes = vec![0u8; len];
-        reader.read_exact(&mut bytes)?;
-        batch.push(String::from_utf8_lossy(&bytes).into_owned());
-        if batch.len() >= CHUNK_SIZE {
-            chunks.push(Arc::new(batch));
-            batch = Vec::with_capacity(CHUNK_SIZE);
-        }
-    }
-    if !batch.is_empty() {
-        chunks.push(Arc::new(batch));
-    }
-    Ok(chunks)
-}
-
-fn load_cached_source_into_state(source: &UnearthIndexSource, state: &State) -> io::Result<bool> {
-    let Some(path) = source_cache_path(source) else {
-        return Ok(false);
-    };
-    if !path.is_file() {
-        return Ok(false);
-    }
-    let chunks = read_binary_cached_chunks(&path)?;
-    let total_len: usize = chunks.iter().map(|chunk| chunk.len()).sum();
-    {
-        let mut state_chunks = state.chunks.lock().unwrap();
-        *state_chunks = chunks;
-    }
-    state.total_len.store(total_len, Ordering::SeqCst);
-    state.selection_index.store(0, Ordering::SeqCst);
-    state.ui_version.fetch_add(1, Ordering::SeqCst);
-    Ok(true)
-}
-
-fn write_batch_to_cache(cache: &mut Option<BufWriter<File>>, batch: &[String]) -> io::Result<()> {
-    if let Some(writer) = cache.as_mut() {
-        for line in batch {
-            write_binary_record(writer, line)?;
-        }
-    }
-    Ok(())
-}
-
-fn read_unearth_index_direct(
-    source: &UnearthIndexSource,
-    state: &State,
-    publish: bool,
-) -> io::Result<()> {
-    let root = normalize_index_root(&source.root)?;
-    let root_prefix = index_path_prefix(&root);
-    let conn = Connection::open(unearth_index_db_path()?).map_err(io::Error::other)?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT d.path, s.value, e.kind
-             FROM entries e
-             JOIN dirs d ON e.dir_id = d.id
-             JOIN strings s ON e.name_id = s.id
-             WHERE d.path = ?1 OR d.path LIKE ?2",
-        )
-        .map_err(io::Error::other)?;
-    let mut rows = stmt
-        .query(params![root, format!("{}%", root_prefix)])
-        .map_err(io::Error::other)?;
-
-    let cache_path = source_cache_path(source);
-    let tmp_path = cache_path
-        .as_ref()
-        .map(|path| path.with_extension("bin.tmp"));
-    let mut cache_writer = if let Some(path) = tmp_path.as_ref() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        Some(BufWriter::with_capacity(1024 * 1024, File::create(path)?))
-    } else {
-        None
-    };
-
-    let mut batch = Vec::with_capacity(FIRST_LIVE_CHUNK_SIZE);
     while let Some(row) = rows.next().map_err(io::Error::other)? {
         let dir_path: String = row.get(0).map_err(io::Error::other)?;
         let name: String = row.get(1).map_err(io::Error::other)?;
@@ -496,27 +406,15 @@ fn read_unearth_index_direct(
             continue;
         }
         batch.push(path);
-        if batch.len() >= FIRST_LIVE_CHUNK_SIZE {
-            if publish {
-                publish_chunk_and_cache(state, &mut cache_writer, batch)?;
-            } else {
-                write_batch_to_cache(&mut cache_writer, &batch)?;
-            }
-            batch = Vec::with_capacity(FIRST_LIVE_CHUNK_SIZE);
+        if batch.len() >= CHUNK_SIZE {
+            chunks.push(Arc::new(batch));
+            batch = Vec::with_capacity(CHUNK_SIZE);
         }
     }
-    if publish {
-        publish_chunk_and_cache(state, &mut cache_writer, batch)?;
-    } else {
-        write_batch_to_cache(&mut cache_writer, &batch)?;
+    if !batch.is_empty() {
+        chunks.push(Arc::new(batch));
     }
-    if let Some(mut writer) = cache_writer {
-        writer.flush()?;
-        if let (Some(tmp), Some(final_path)) = (tmp_path.as_ref(), cache_path.as_ref()) {
-            std::fs::rename(tmp, final_path)?;
-        }
-    }
-    Ok(())
+    Ok(chunks)
 }
 
 fn plain_unearth_command(source: &UnearthIndexSource) -> Vec<String> {
@@ -528,35 +426,11 @@ fn plain_unearth_command(source: &UnearthIndexSource) -> Vec<String> {
         .collect()
 }
 
-fn write_chunks_to_source_cache(
-    source: &UnearthIndexSource,
-    chunks: &[Arc<Vec<String>>],
-) -> io::Result<()> {
-    let Some(cache_path) = source_cache_path(source) else {
-        return Ok(());
-    };
-    let tmp_path = cache_path.with_extension("bin.tmp");
-    if let Some(parent) = tmp_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(&tmp_path)?);
-    for chunk in chunks {
-        for line in chunk.iter() {
-            write_binary_record(&mut writer, line)?;
-        }
-    }
-    writer.flush()?;
-    std::fs::rename(tmp_path, cache_path)?;
-    Ok(())
-}
-
 fn refresh_source_with_plain_unearth(
     source: &UnearthIndexSource,
 ) -> io::Result<Vec<Arc<Vec<String>>>> {
     let command = plain_unearth_command(source);
-    let chunks = read_source_command(&command)?;
-    write_chunks_to_source_cache(source, &chunks)?;
-    Ok(chunks)
+    read_source_command(&command)
 }
 
 fn chunk_offsets(chunks: &[Arc<Vec<String>>]) -> Vec<usize> {
@@ -628,7 +502,7 @@ fn main() -> io::Result<()> {
         query: Mutex::new(String::new()),
         matches: Mutex::new(Arc::new(Vec::new())),
         selection_index: AtomicUsize::new(0),
-        ui_version: AtomicUsize::new(0),
+        ui_version: AtomicUsize::new(1),
         query_version: AtomicUsize::new(0),
     });
 
@@ -637,62 +511,37 @@ fn main() -> io::Result<()> {
     if let Some(source) = optimized_unearth_source {
         let refresh_interval = app_config.source_refresh;
         let refresh_once = app_config.source_refresh_once;
+        let refresh_completed = Arc::new(Mutex::new(false));
+        let index_source = source.clone();
+        let index_state = Arc::clone(&state_reader);
+        let index_refresh_completed = Arc::clone(&refresh_completed);
         thread::spawn(move || {
-            let had_cache = load_cached_source_into_state(&source, &state_reader).unwrap_or(false);
-            if !had_cache {
-                {
-                    let mut chunks = state_reader.chunks.lock().unwrap();
-                    chunks.clear();
-                }
-                state_reader.total_len.store(0, Ordering::SeqCst);
-                state_reader.selection_index.store(0, Ordering::SeqCst);
-                state_reader.ui_version.fetch_add(1, Ordering::SeqCst);
-            }
-            if !had_cache {
-                let _ = read_unearth_index_direct(&source, &state_reader, true);
-            }
-
-            if refresh_once || refresh_interval.is_some() {
-                if let Ok(new_chunks) = source_cache_path(&source)
-                    .ok_or_else(|| io::Error::other("missing source cache path"))
-                    .and_then(|_| refresh_source_with_plain_unearth(&source))
-                {
-                    let total_len: usize = new_chunks.iter().map(|chunk| chunk.len()).sum();
-                    {
-                        let mut chunks = state_reader.chunks.lock().unwrap();
-                        *chunks = new_chunks;
-                    }
-                    state_reader.total_len.store(total_len, Ordering::SeqCst);
-                    state_reader.selection_index.store(0, Ordering::SeqCst);
-                    if !state_reader.query.lock().unwrap().is_empty() {
-                        state_reader.query_version.fetch_add(1, Ordering::SeqCst);
-                    }
-                    state_reader.ui_version.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-
-            if let Some(interval) = refresh_interval {
-                loop {
-                    thread::sleep(interval);
-                    if let Ok(new_chunks) = source_cache_path(&source)
-                        .ok_or_else(|| io::Error::other("missing source cache path"))
-                        .and_then(|_| refresh_source_with_plain_unearth(&source))
-                    {
-                        let total_len: usize = new_chunks.iter().map(|chunk| chunk.len()).sum();
-                        {
-                            let mut chunks = state_reader.chunks.lock().unwrap();
-                            *chunks = new_chunks;
-                        }
-                        state_reader.total_len.store(total_len, Ordering::SeqCst);
-                        state_reader.selection_index.store(0, Ordering::SeqCst);
-                        if !state_reader.query.lock().unwrap().is_empty() {
-                            state_reader.query_version.fetch_add(1, Ordering::SeqCst);
-                        }
-                        state_reader.ui_version.fetch_add(1, Ordering::SeqCst);
-                    }
+            if let Ok(chunks) = read_unearth_index_direct(&index_source) {
+                let refresh_completed = index_refresh_completed.lock().unwrap();
+                if !*refresh_completed {
+                    replace_source_chunks(&index_state, chunks);
                 }
             }
         });
+
+        if refresh_once || refresh_interval.is_some() {
+            thread::spawn(move || {
+                if let Ok(new_chunks) = refresh_source_with_plain_unearth(&source) {
+                    let mut refresh_completed = refresh_completed.lock().unwrap();
+                    replace_source_chunks(&state_reader, new_chunks);
+                    *refresh_completed = true;
+                }
+
+                while let Some(interval) = refresh_interval {
+                    thread::sleep(interval);
+                    if let Ok(new_chunks) = refresh_source_with_plain_unearth(&source) {
+                        let mut refresh_completed = refresh_completed.lock().unwrap();
+                        replace_source_chunks(&state_reader, new_chunks);
+                        *refresh_completed = true;
+                    }
+                }
+            });
+        }
     } else if let Some((command, refresh_interval)) = live_source {
         let command = command.clone();
         thread::spawn(move || {
