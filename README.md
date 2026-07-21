@@ -4,16 +4,24 @@
 It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prints the selected line to `stdout`.
 
 ## Current Behavior
-- Case-insensitive, multi-term substring matching.
-- Query is split by whitespace; each term must be present for a line to match.
+- Case-insensitive exact path matching and ranking through
+  `fuzzy_rank::path::bulk`.
+- Query terms match literally in path order. Compact terms can reconstruct
+  ordered path tokens, so `geminipackages` matches `gemini-cli/packages`.
 - Progressive ingestion of large inputs in `20,000`-line chunks.
 - Optional `--source` mode that launches a command and reads its stdout.
+- Optional `--highlight-match`/`--match-red` rendering for visible query matches.
+- Optional `--hyperlink` rendering using terminal OSC-8 `file://` links.
+- Visible paths use `LS_COLORS`-compatible directory, symlink, executable, and
+  filename-pattern colors; file metadata is checked only for displayed rows.
 - Optional live source reloads that replace candidates while the picker is open.
-- Optimized `unearth --index "*"` sources read the shared `unearth.db` directly;
-  `friz` does not create a second persistent path cache. Indexed rows are loaded
-  directory-first and published atomically, while requested source refreshes run
-  independently.
-- Parallel search across chunks with `rayon`.
+- Optimized `unearth --index "*" -H` sources read Unearth's per-root fast-start
+  snapshot. Its count and first 128 matching paths are loaded synchronously for
+  the initial frame; remaining records stream in `20,000`-path chunks.
+- Friz does not own or create persistent path data. Unearth owns snapshot
+  generation, atomic replacement, and purge. Friz falls back to direct SQLite
+  loading when a compatible snapshot is unavailable.
+- Parallel search and full-result sorting with `rayon`.
 - In-place terminal rendering with both default and `--reverse` layouts.
 - `jemalloc` as global allocator for high-churn workloads.
 
@@ -53,12 +61,15 @@ unearth --index-refresh /mnt/data
 friz --reverse --header="Select path" --source unearth --index "*" -d -H --color=never /mnt/data
 friz --reverse --refresh-source-once --header="Select path" --source unearth --index "*" -d -H --color=never /mnt/data
 friz --reverse --live-source --header="Select path" --source unearth --index "*" -d -H --color=never /mnt/data
+friz --reverse --highlight-match --hyperlink --source unearth --index "*" -d -H --color=never /mnt/data
 ```
 
 ## CLI Options
 - `--reverse`: top-down layout (prompt first, results below).
 - `--height <N>` or `--height=<N>`: list height as percent of terminal height (`40` and `40%` are both accepted).
 - `--header=<text>`: optional header line.
+- `--highlight-match` or `--match-red`: color query-matched characters red in visible rows.
+- `--hyperlink`: wrap visible absolute paths in terminal OSC-8 `file://` hyperlinks.
 - `--live-source`: re-run `--source` every 5 seconds and replace the candidate list.
 - `--refresh-source-once`: run one immediate source refresh, replace the candidate list once, then stop refreshing.
 - `--source-refresh-ms <N>` or `--source-refresh-ms=<N>`: set live source reload interval.
@@ -77,15 +88,31 @@ Note: header parsing is currently `--header=<text>` form.
 ## Pipeline Order
 1. Parse CLI flags.
 2. Open `/dev/tty` for interactive input/output while preserving piped `stdin` or launching `--source`.
-3. Reader thread streams source lines into chunk storage.
-4. Search thread recomputes matches when query/data versions change.
-5. Render loop updates the TUI when state version changes.
-6. On `Enter`, print selected line and clean up terminal state.
+3. For an optimized indexed Unearth source, read the snapshot header and first
+   128 selected paths before rendering; otherwise begin with an empty source.
+4. Reader thread streams the snapshot, SQLite fallback, or source lines into
+   chunk storage.
+5. Requested source refreshes begin only after initial indexed ingestion, so a
+   filesystem walk does not compete with cold snapshot/database reads.
+6. Search thread recomputes matches when query/data versions change.
+7. Render loop updates the TUI when state version changes.
+8. On `Enter`, print the selected line and clean up terminal state.
 
 ## Implementation Notes
 - Shared state uses fine-grained `Mutex` + `AtomicUsize` fields to reduce lock contention.
-- Optimized unearth sources use `~/.cache/unearth/index/unearth.db` (or
-  `$XDG_CACHE_HOME/unearth/index/unearth.db`) as their only persistent store.
+- Optimized Unearth sources use the versioned `<root-hash>.snapshot` beside
+  `~/.cache/unearth/index/unearth.db` (or the corresponding `$XDG_CACHE_HOME`
+  path). The snapshot header supplies final all/file/directory counts without
+  scanning SQLite.
+- The UI tracks advertised source count separately from loaded record count.
+  Empty-query navigation is bounded by loaded records, while the first frame can
+  display the final `total/total` count immediately.
+- Snapshots contain hidden paths and are currently selected only for `-H` /
+  `--hidden` indexed sources. Other filter combinations use the SQLite fallback.
 - Search aborts stale work using atomic query version checks.
-- Result ordering is deterministic: score then source index.
+- Result ordering uses fuzzy-rank's exact-path pipeline: exact phrase,
+  subphrase vector, exact coverage, ordered compound coverage, segment,
+  position, caller score, insertions, depth, and path key. Source index resolves
+  duplicate-path ties. Trailing path separators do not create empty basename
+  components or increase ranked path depth.
 - Rendering clears previous frame by tracked height to avoid progressive frame stacking.

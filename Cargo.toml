@@ -1,10 +1,11 @@
 [package]
 name = "friz"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 
 [dependencies]
 frizbee = "0.8.3"
+fuzzy-rank = { path = "../fuzzy-rank" }
 crossterm = "0.29.0"
 clap = "4.6.0"
 tikv-jemallocator = "0.6.1"

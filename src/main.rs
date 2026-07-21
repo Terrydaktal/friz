@@ -2,6 +2,7 @@ use rayon::prelude::*;
 use rusqlite::{params, Connection};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,6 +19,7 @@ use crossterm::{
     terminal::{self, ClearType, DisableLineWrap, EnableLineWrap},
 };
 use frizbee::MatchIndices;
+use fuzzy_rank::path::bulk;
 use tikv_jemallocator::Jemalloc;
 
 #[global_allocator]
@@ -25,6 +27,16 @@ static GLOBAL: Jemalloc = Jemalloc;
 
 const CHUNK_SIZE: usize = 20_000;
 const FIRST_LIVE_CHUNK_SIZE: usize = 1_000;
+const INDEX_SNAPSHOT_MAGIC: &[u8; 8] = b"UNRTHS01";
+const INDEX_SNAPSHOT_PREVIEW_SIZE: usize = 128;
+
+#[derive(Clone)]
+struct LsColors {
+    patterns: Vec<(String, String)>,
+    directory: String,
+    symlink: String,
+    executable: String,
+}
 
 // 1. CLI ARGUMENT PARSER
 #[derive(Clone)]
@@ -32,6 +44,9 @@ struct AppConfig {
     height_percent: Option<f32>,
     reverse: bool,
     header: Option<String>,
+    hyperlinks: bool,
+    highlight_match: bool,
+    ls_colors: LsColors,
     source_command: Option<Vec<String>>,
     source_refresh: Option<Duration>,
     source_refresh_once: bool,
@@ -42,6 +57,9 @@ fn parse_args() -> AppConfig {
         height_percent: None,
         reverse: false,
         header: None,
+        hyperlinks: false,
+        highlight_match: false,
+        ls_colors: parse_ls_colors(),
         source_command: None,
         source_refresh: None,
         source_refresh_once: false,
@@ -65,6 +83,10 @@ fn parse_args() -> AppConfig {
             }
         } else if arg.starts_with("--header=") {
             config.header = Some(arg.strip_prefix("--header=").unwrap().to_string());
+        } else if arg == "--hyperlink" {
+            config.hyperlinks = true;
+        } else if arg == "--highlight-match" || arg == "--match-red" {
+            config.highlight_match = true;
         } else if arg == "--live-source" {
             config.source_refresh = Some(Duration::from_millis(5000));
         } else if arg == "--refresh-source-once" {
@@ -154,7 +176,7 @@ fn read_source_command(command: &[String]) -> io::Result<Vec<Arc<Vec<String>>>> 
     Ok(chunks)
 }
 
-fn publish_source_chunk(state: &State, chunk: Vec<String>) {
+fn publish_source_chunk_with_repaint(state: &State, chunk: Vec<String>, repaint: bool) {
     let chunk_len = chunk.len();
     if chunk_len == 0 {
         return;
@@ -164,12 +186,19 @@ fn publish_source_chunk(state: &State, chunk: Vec<String>) {
         let mut chunks = state.chunks.lock().unwrap();
         chunks.push(Arc::new(chunk));
     }
-    state.total_len.fetch_add(chunk_len, Ordering::SeqCst);
+    let loaded_len = state.loaded_len.fetch_add(chunk_len, Ordering::SeqCst) + chunk_len;
+    state.total_len.fetch_max(loaded_len, Ordering::SeqCst);
 
     if !state.query.lock().unwrap().is_empty() {
         state.query_version.fetch_add(1, Ordering::SeqCst);
     }
-    state.ui_version.fetch_add(1, Ordering::SeqCst);
+    if repaint {
+        state.ui_version.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn publish_source_chunk(state: &State, chunk: Vec<String>) {
+    publish_source_chunk_with_repaint(state, chunk, true);
 }
 
 fn replace_source_chunks(state: &State, chunks: Vec<Arc<Vec<String>>>) {
@@ -179,6 +208,7 @@ fn replace_source_chunks(state: &State, chunks: Vec<Arc<Vec<String>>>) {
         *state_chunks = chunks;
     }
     state.total_len.store(total_len, Ordering::SeqCst);
+    state.loaded_len.store(total_len, Ordering::SeqCst);
     state.selection_index.store(0, Ordering::SeqCst);
     if !state.query.lock().unwrap().is_empty() {
         state.query_version.fetch_add(1, Ordering::SeqCst);
@@ -205,6 +235,7 @@ fn stream_first_source_command(command: &[String], state: &State) -> io::Result<
         chunks.clear();
     }
     state.total_len.store(0, Ordering::SeqCst);
+    state.loaded_len.store(0, Ordering::SeqCst);
     state.selection_index.store(0, Ordering::SeqCst);
     state.ui_version.fetch_add(1, Ordering::SeqCst);
 
@@ -317,6 +348,138 @@ fn unearth_index_db_path() -> io::Result<PathBuf> {
         .join("unearth")
         .join("index")
         .join("unearth.db"))
+}
+
+fn unearth_index_snapshot_path(root: &str) -> io::Result<PathBuf> {
+    let root_hash = root.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    let file_name = format!("{root_hash:016x}.snapshot");
+    Ok(unearth_index_db_path()?
+        .parent()
+        .ok_or_else(|| io::Error::other("invalid unearth index path"))?
+        .join(file_name))
+}
+
+struct UnearthSnapshotReader {
+    reader: BufReader<File>,
+    remaining_records: u64,
+    dirs_only: bool,
+    files_only: bool,
+    total_len: usize,
+}
+
+impl UnearthSnapshotReader {
+    fn next_path(&mut self) -> io::Result<Option<String>> {
+        while self.remaining_records > 0 {
+            let mut kind = [0u8; 1];
+            self.reader.read_exact(&mut kind)?;
+            let mut len = [0u8; 4];
+            self.reader.read_exact(&mut len)?;
+            let path_len = u32::from_le_bytes(len) as usize;
+            if path_len > 16 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unearth snapshot path is unreasonably large",
+                ));
+            }
+            let mut bytes = vec![0u8; path_len];
+            self.reader.read_exact(&mut bytes)?;
+            self.remaining_records -= 1;
+
+            let selected = if self.dirs_only {
+                kind[0] == 1
+            } else if self.files_only {
+                kind[0] == 0
+            } else {
+                true
+            };
+            if selected {
+                return String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
+    let mut value = [0u8; 8];
+    reader.read_exact(&mut value)?;
+    Ok(u64::from_le_bytes(value))
+}
+
+fn open_unearth_snapshot(
+    source: &UnearthIndexSource,
+) -> io::Result<(UnearthSnapshotReader, Vec<String>)> {
+    if !source.hidden {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "snapshots currently contain hidden paths",
+        ));
+    }
+
+    let file = File::open(unearth_index_snapshot_path(&source.normalized_root)?)?;
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut magic = [0u8; 8];
+    reader.read_exact(&mut magic)?;
+    if &magic != INDEX_SNAPSHOT_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported unearth snapshot version",
+        ));
+    }
+
+    let mut root_len = [0u8; 4];
+    reader.read_exact(&mut root_len)?;
+    let root_len = u32::from_le_bytes(root_len) as usize;
+    if root_len > 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unearth snapshot root is unreasonably large",
+        ));
+    }
+    let mut root = vec![0u8; root_len];
+    reader.read_exact(&mut root)?;
+    if root != source.normalized_root.as_bytes() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unearth snapshot root does not match the requested root",
+        ));
+    }
+
+    let all_count = read_u64(&mut reader)?;
+    let file_count = read_u64(&mut reader)?;
+    let dir_count = read_u64(&mut reader)?;
+    let selected_count = if source.dirs_only {
+        dir_count
+    } else if source.files_only {
+        file_count
+    } else {
+        all_count
+    };
+    let total_len = usize::try_from(selected_count).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unearth snapshot is too large for this platform",
+        )
+    })?;
+    let mut snapshot = UnearthSnapshotReader {
+        reader,
+        remaining_records: all_count,
+        dirs_only: source.dirs_only,
+        files_only: source.files_only,
+        total_len,
+    };
+    let mut preview = Vec::with_capacity(INDEX_SNAPSHOT_PREVIEW_SIZE.min(total_len));
+    while preview.len() < INDEX_SNAPSHOT_PREVIEW_SIZE {
+        let Some(path) = snapshot.next_path()? else {
+            break;
+        };
+        preview.push(path);
+    }
+    Ok((snapshot, preview))
 }
 
 fn normalize_index_root(raw: &str) -> io::Result<String> {
@@ -433,6 +596,39 @@ fn refresh_source_with_plain_unearth(
     read_source_command(&command)
 }
 
+fn stream_unearth_snapshot(mut snapshot: UnearthSnapshotReader, state: &State) -> io::Result<()> {
+    let mut batch = Vec::with_capacity(CHUNK_SIZE);
+    while let Some(path) = snapshot.next_path()? {
+        batch.push(path);
+        if batch.len() >= CHUNK_SIZE {
+            publish_source_chunk_with_repaint(state, batch, false);
+            batch = Vec::with_capacity(CHUNK_SIZE);
+        }
+    }
+    publish_source_chunk_with_repaint(state, batch, false);
+    Ok(())
+}
+
+fn run_optimized_source_refreshes(
+    source: &UnearthIndexSource,
+    state: &State,
+    refresh_once: bool,
+    refresh_interval: Option<Duration>,
+) {
+    if refresh_once || refresh_interval.is_some() {
+        if let Ok(new_chunks) = refresh_source_with_plain_unearth(source) {
+            replace_source_chunks(state, new_chunks);
+        }
+    }
+
+    while let Some(interval) = refresh_interval {
+        thread::sleep(interval);
+        if let Ok(new_chunks) = refresh_source_with_plain_unearth(source) {
+            replace_source_chunks(state, new_chunks);
+        }
+    }
+}
+
 fn chunk_offsets(chunks: &[Arc<Vec<String>>]) -> Vec<usize> {
     let mut offsets = Vec::with_capacity(chunks.len());
     let mut next = 0usize;
@@ -458,6 +654,7 @@ fn line_at_global_index(chunks: &[Arc<Vec<String>>], global_idx: usize) -> Optio
 struct State {
     chunks: Mutex<Vec<Arc<Vec<String>>>>,
     total_len: AtomicUsize,
+    loaded_len: AtomicUsize,
     query: Mutex<String>,
     matches: Mutex<Arc<Vec<MatchIndices>>>,
     selection_index: AtomicUsize,
@@ -482,6 +679,23 @@ fn main() -> io::Result<()> {
         .source_command
         .as_deref()
         .and_then(detect_unearth_index_source);
+    let (optimized_snapshot, initial_chunks, initial_total_len, initial_loaded_len) =
+        match optimized_unearth_source
+            .as_ref()
+            .and_then(|source| open_unearth_snapshot(source).ok())
+        {
+            Some((snapshot, preview)) => {
+                let total_len = snapshot.total_len;
+                let loaded_len = preview.len();
+                let chunks = if preview.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Arc::new(preview)]
+                };
+                (Some(snapshot), chunks, total_len, loaded_len)
+            }
+            None => (None, Vec::new(), 0, 0),
+        };
     let input_source = if live_source.is_none()
         && refresh_once_source.is_none()
         && optimized_unearth_source.is_none()
@@ -497,8 +711,9 @@ fn main() -> io::Result<()> {
     let mut tty_out = BufWriter::with_capacity(8192, tty_out_file);
 
     let state = Arc::new(State {
-        chunks: Mutex::new(Vec::new()),
-        total_len: AtomicUsize::new(0),
+        chunks: Mutex::new(initial_chunks),
+        total_len: AtomicUsize::new(initial_total_len),
+        loaded_len: AtomicUsize::new(initial_loaded_len),
         query: Mutex::new(String::new()),
         matches: Mutex::new(Arc::new(Vec::new())),
         selection_index: AtomicUsize::new(0),
@@ -511,37 +726,18 @@ fn main() -> io::Result<()> {
     if let Some(source) = optimized_unearth_source {
         let refresh_interval = app_config.source_refresh;
         let refresh_once = app_config.source_refresh_once;
-        let refresh_completed = Arc::new(Mutex::new(false));
-        let index_source = source.clone();
-        let index_state = Arc::clone(&state_reader);
-        let index_refresh_completed = Arc::clone(&refresh_completed);
         thread::spawn(move || {
-            if let Ok(chunks) = read_unearth_index_direct(&index_source) {
-                let refresh_completed = index_refresh_completed.lock().unwrap();
-                if !*refresh_completed {
-                    replace_source_chunks(&index_state, chunks);
+            let loaded_snapshot = match optimized_snapshot {
+                Some(snapshot) => stream_unearth_snapshot(snapshot, &state_reader).is_ok(),
+                None => false,
+            };
+            if !loaded_snapshot {
+                if let Ok(chunks) = read_unearth_index_direct(&source) {
+                    replace_source_chunks(&state_reader, chunks);
                 }
             }
+            run_optimized_source_refreshes(&source, &state_reader, refresh_once, refresh_interval);
         });
-
-        if refresh_once || refresh_interval.is_some() {
-            thread::spawn(move || {
-                if let Ok(new_chunks) = refresh_source_with_plain_unearth(&source) {
-                    let mut refresh_completed = refresh_completed.lock().unwrap();
-                    replace_source_chunks(&state_reader, new_chunks);
-                    *refresh_completed = true;
-                }
-
-                while let Some(interval) = refresh_interval {
-                    thread::sleep(interval);
-                    if let Ok(new_chunks) = refresh_source_with_plain_unearth(&source) {
-                        let mut refresh_completed = refresh_completed.lock().unwrap();
-                        replace_source_chunks(&state_reader, new_chunks);
-                        *refresh_completed = true;
-                    }
-                }
-            });
-        }
     } else if let Some((command, refresh_interval)) = live_source {
         let command = command.clone();
         thread::spawn(move || {
@@ -550,17 +746,7 @@ fn main() -> io::Result<()> {
             loop {
                 thread::sleep(refresh_interval);
                 if let Ok(new_chunks) = read_source_command(&command) {
-                    let total_len: usize = new_chunks.iter().map(|chunk| chunk.len()).sum();
-                    {
-                        let mut chunks = state_reader.chunks.lock().unwrap();
-                        *chunks = new_chunks;
-                    }
-                    state_reader.total_len.store(total_len, Ordering::SeqCst);
-                    state_reader.selection_index.store(0, Ordering::SeqCst);
-                    if !state_reader.query.lock().unwrap().is_empty() {
-                        state_reader.query_version.fetch_add(1, Ordering::SeqCst);
-                    }
-                    state_reader.ui_version.fetch_add(1, Ordering::SeqCst);
+                    replace_source_chunks(&state_reader, new_chunks);
                 }
             }
         });
@@ -592,41 +778,12 @@ fn main() -> io::Result<()> {
                 line.clear();
 
                 if local_batch.len() >= CHUNK_SIZE {
-                    let chunk = Arc::new(local_batch);
+                    publish_source_chunk(&state_reader, local_batch);
                     local_batch = Vec::with_capacity(CHUNK_SIZE);
-
-                    {
-                        let mut chunks = state_reader.chunks.lock().unwrap();
-                        chunks.push(chunk);
-                    }
-                    state_reader
-                        .total_len
-                        .fetch_add(CHUNK_SIZE, Ordering::SeqCst);
-
-                    let q = state_reader.query.lock().unwrap();
-                    if !q.is_empty() {
-                        state_reader.query_version.fetch_add(1, Ordering::SeqCst);
-                    }
-                    state_reader.ui_version.fetch_add(1, Ordering::SeqCst);
                 }
             }
 
-            if !local_batch.is_empty() {
-                let chunk_len = local_batch.len();
-                let chunk = Arc::new(local_batch);
-                {
-                    let mut chunks = state_reader.chunks.lock().unwrap();
-                    chunks.push(chunk);
-                }
-                state_reader
-                    .total_len
-                    .fetch_add(chunk_len, Ordering::SeqCst);
-                let q = state_reader.query.lock().unwrap();
-                if !q.is_empty() {
-                    state_reader.query_version.fetch_add(1, Ordering::SeqCst);
-                }
-                state_reader.ui_version.fetch_add(1, Ordering::SeqCst);
-            }
+            publish_source_chunk(&state_reader, local_batch);
             if let Some(mut child) = source_child.take() {
                 let _ = child.wait();
             }
@@ -643,7 +800,7 @@ fn main() -> io::Result<()> {
             thread::sleep(Duration::from_millis(5));
 
             let current_q_ver = state_search.query_version.load(Ordering::SeqCst);
-            let current_total_len = state_search.total_len.load(Ordering::SeqCst);
+            let current_total_len = state_search.loaded_len.load(Ordering::SeqCst);
 
             let q_changed = current_q_ver != last_query_version;
             let h_changed = current_total_len != last_total_len
@@ -674,7 +831,7 @@ fn main() -> io::Result<()> {
 
                 let offsets = chunk_offsets(&chunks);
 
-                let mut new_matches: Vec<MatchIndices> = chunks
+                let mut ranked_matches: Vec<(bulk::BulkPathMatch<'_>, MatchIndices)> = chunks
                     .par_iter()
                     .enumerate()
                     .filter_map(|(chunk_idx, chunk)| {
@@ -686,68 +843,33 @@ fn main() -> io::Result<()> {
                         let mut processed = Vec::new();
 
                         for (item_idx, line) in chunk.iter().enumerate() {
-                            let line_lower = line.to_lowercase();
-                            let mut all_found = true;
-                            let mut indices = Vec::new();
-
-                            for part in &terms {
-                                let mut search_start = 0;
-                                let mut found_part = false;
-
-                                while let Some(pos) = line_lower[search_start..].find(part) {
-                                    let actual_pos = search_start + pos;
-                                    if line_lower.len() == line.len() {
-                                        for i in 0..part.len() {
-                                            indices.push(actual_pos + i);
+                            if let Some(rank) = bulk::exact_match(line, &terms, 0.0) {
+                                let line_lower = line.to_lowercase();
+                                let mut indices = Vec::new();
+                                for part in &terms {
+                                    let mut search_start = 0;
+                                    while let Some(pos) = line_lower[search_start..].find(part) {
+                                        let actual_pos = search_start + pos;
+                                        if line_lower.len() == line.len() {
+                                            indices.extend(actual_pos..actual_pos + part.len());
+                                        } else {
+                                            indices.push(actual_pos);
                                         }
-                                    } else {
-                                        indices.push(actual_pos);
-                                    }
-                                    found_part = true;
-                                    search_start = actual_pos + part.len();
-                                    if part.is_empty() {
-                                        break;
+                                        search_start = actual_pos + part.len();
                                     }
                                 }
-
-                                if !found_part {
-                                    all_found = false;
-                                    break;
-                                }
-                            }
-
-                            if all_found {
                                 indices.sort_unstable();
                                 indices.dedup();
 
-                                // Prioritize paths whose final segment (file/final dir name)
-                                // contains one or more query terms.
-                                let trimmed = line_lower.trim_end_matches('/');
-                                let tail = if trimmed.is_empty() {
-                                    line_lower.as_str()
-                                } else {
-                                    trimmed.rsplit('/').next().unwrap_or(trimmed)
-                                };
-                                let tail_term_hits = terms
-                                    .iter()
-                                    .filter(|part| !part.is_empty() && tail.contains(part.as_str()))
-                                    .count()
-                                    as i32;
-                                let tail_bonus = if tail_term_hits > 0 {
-                                    4000 + (tail_term_hits - 1) * 1500
-                                } else {
-                                    0
-                                };
-                                let base_score = 20000i32.saturating_sub(line.len() as i32);
-                                let final_score =
-                                    (base_score + tail_bonus).clamp(0, u16::MAX as i32) as u16;
-
-                                processed.push(MatchIndices {
-                                    index: offsets[chunk_idx].saturating_add(item_idx) as u32,
-                                    score: final_score,
-                                    indices,
-                                    exact: true,
-                                });
+                                processed.push((
+                                    rank,
+                                    MatchIndices {
+                                        index: offsets[chunk_idx].saturating_add(item_idx) as u32,
+                                        score: 0,
+                                        indices,
+                                        exact: true,
+                                    },
+                                ));
                             }
                         }
                         Some(processed)
@@ -756,9 +878,17 @@ fn main() -> io::Result<()> {
                     .collect();
 
                 if state_search.query_version.load(Ordering::SeqCst) == current_q_ver {
-                    new_matches.sort_unstable_by(|a, b| {
-                        b.score.cmp(&a.score).then_with(|| a.index.cmp(&b.index))
-                    });
+                    ranked_matches.par_sort_unstable_by(
+                        |(left_rank, left), (right_rank, right)| {
+                            left_rank
+                                .compare(right_rank)
+                                .then_with(|| left.index.cmp(&right.index))
+                        },
+                    );
+                    let new_matches = ranked_matches
+                        .into_iter()
+                        .map(|(_, matched)| matched)
+                        .collect();
                     *state_search.matches.lock().unwrap() = Arc::new(new_matches);
                     state_search.selection_index.store(0, Ordering::SeqCst);
                     state_search.ui_version.fetch_add(1, Ordering::SeqCst);
@@ -780,7 +910,7 @@ fn main() -> io::Result<()> {
             let total_results = {
                 let q = state.query.lock().unwrap();
                 if q.is_empty() {
-                    state.total_len.load(Ordering::SeqCst)
+                    state.loaded_len.load(Ordering::SeqCst)
                 } else {
                     state.matches.lock().unwrap().len()
                 }
@@ -795,7 +925,7 @@ fn main() -> io::Result<()> {
         };
 
         if version != last_rendered_version {
-            let (q, sel, matches, chunks, total_len) = {
+            let (q, sel, matches, chunks, total_len, loaded_len) = {
                 let q_val = state.query.lock().unwrap().clone();
                 let matches_val = Arc::clone(&*state.matches.lock().unwrap());
                 let chunks_val = state.chunks.lock().unwrap().clone();
@@ -805,6 +935,7 @@ fn main() -> io::Result<()> {
                     matches_val,
                     chunks_val,
                     state.total_len.load(Ordering::SeqCst),
+                    state.loaded_len.load(Ordering::SeqCst),
                 )
             };
             last_rendered_height = render(
@@ -814,6 +945,7 @@ fn main() -> io::Result<()> {
                 &matches,
                 &chunks,
                 total_len,
+                loaded_len,
                 last_rendered_height,
                 &app_config,
             )?;
@@ -840,7 +972,7 @@ fn main() -> io::Result<()> {
                                 )
                             };
                             let total_results = if q.is_empty() {
-                                state.total_len.load(Ordering::SeqCst)
+                                state.loaded_len.load(Ordering::SeqCst)
                             } else {
                                 matches.len()
                             };
@@ -867,7 +999,7 @@ fn main() -> io::Result<()> {
                             let total_results = {
                                 let q = state.query.lock().unwrap();
                                 if q.is_empty() {
-                                    state.total_len.load(Ordering::SeqCst)
+                                    state.loaded_len.load(Ordering::SeqCst)
                                 } else {
                                     state.matches.lock().unwrap().len()
                                 }
@@ -889,7 +1021,7 @@ fn main() -> io::Result<()> {
                             let total_results = {
                                 let q = state.query.lock().unwrap();
                                 if q.is_empty() {
-                                    state.total_len.load(Ordering::SeqCst)
+                                    state.loaded_len.load(Ordering::SeqCst)
                                 } else {
                                     state.matches.lock().unwrap().len()
                                 }
@@ -908,6 +1040,7 @@ fn main() -> io::Result<()> {
                             }
                         }
                         (KeyCode::Backspace, KeyModifiers::CONTROL)
+                        | (KeyCode::Backspace, KeyModifiers::ALT)
                         | (KeyCode::Char('w'), KeyModifiers::CONTROL)
                         | (KeyCode::Char('h'), KeyModifiers::CONTROL) => {
                             let mut q = state.query.lock().unwrap();
@@ -950,6 +1083,118 @@ fn main() -> io::Result<()> {
     }
 }
 
+fn file_uri(path: &str) -> String {
+    let absolute = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path).to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string())
+    };
+    let mut uri = String::from("file://");
+    for byte in absolute.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(byte as char);
+        } else {
+            uri.push('%');
+            uri.push(char::from_digit((byte >> 4) as u32, 16).unwrap());
+            uri.push(char::from_digit((byte & 0x0f) as u32, 16).unwrap());
+        }
+    }
+    uri
+}
+
+fn parse_ls_colors() -> LsColors {
+    let mut colors = LsColors {
+        patterns: Vec::new(),
+        directory: "01;34".to_string(),
+        symlink: "01;36".to_string(),
+        executable: "01;32".to_string(),
+    };
+    if let Ok(spec) = std::env::var("LS_COLORS") {
+        for entry in spec.split(':') {
+            let Some((key, value)) = entry.split_once('=') else {
+                continue;
+            };
+            if key.starts_with('*') {
+                colors.patterns.push((key.to_string(), value.to_string()));
+            } else {
+                match key {
+                    "di" => colors.directory = value.to_string(),
+                    "ln" if value != "target" => colors.symlink = value.to_string(),
+                    "ex" => colors.executable = value.to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    colors
+}
+
+fn ls_glob_matches(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == text;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut cursor = 0usize;
+    let anchored_start = !pattern.starts_with('*');
+    let anchored_end = !pattern.ends_with('*');
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(found) = text[cursor..].find(part) else {
+            return false;
+        };
+        let start = cursor + found;
+        if index == 0 && anchored_start && start != 0 {
+            return false;
+        }
+        cursor = start + part.len();
+    }
+    if anchored_end {
+        parts
+            .iter()
+            .rev()
+            .find(|part| !part.is_empty())
+            .is_some_and(|part| text.ends_with(part))
+    } else {
+        true
+    }
+}
+
+fn ls_color_for_path(path: &str, colors: &LsColors) -> Option<String> {
+    if path.ends_with('/') {
+        return Some(colors.directory.clone());
+    }
+    let metadata = std::fs::symlink_metadata(path).ok();
+    if metadata
+        .as_ref()
+        .is_some_and(|value| value.file_type().is_symlink())
+    {
+        return Some(colors.symlink.clone());
+    }
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    for (pattern, code) in &colors.patterns {
+        if ls_glob_matches(pattern, basename) {
+            return Some(code.clone());
+        }
+    }
+    if metadata
+        .as_ref()
+        .is_some_and(|value| value.permissions().mode() & 0o111 != 0)
+    {
+        return Some(colors.executable.clone());
+    }
+    None
+}
+
+fn basename_start(path: &str) -> usize {
+    path.trim_end_matches('/')
+        .rfind('/')
+        .map_or(0, |separator| separator + 1)
+}
+
 // 6. BI-DIRECTIONAL LAYOUT RENDERER
 fn render<W: Write>(
     w: &mut W,
@@ -958,6 +1203,7 @@ fn render<W: Write>(
     matches: &[MatchIndices],
     chunks: &[Arc<Vec<String>>],
     total_len: usize,
+    loaded_len: usize,
     last_height: usize,
     config: &AppConfig,
 ) -> io::Result<usize> {
@@ -969,7 +1215,7 @@ fn render<W: Write>(
     };
 
     let total_results = if query.is_empty() {
-        total_len
+        loaded_len
     } else {
         matches.len()
     };
@@ -1033,6 +1279,8 @@ fn render<W: Write>(
                 b: 209,
             } // #d1d1d1
         };
+        let ls_code = ls_color_for_path(line, &config.ls_colors);
+        let leaf_start = basename_start(line);
 
         queue!(w, style::SetForegroundColor(base_color))?;
         if is_selected {
@@ -1042,14 +1290,40 @@ fn render<W: Write>(
             write!(w, "  ")?;
         }
 
+        if config.hyperlinks {
+            write!(w, "\x1b]8;;{}\x1b\\", file_uri(line))?;
+        }
+        let mut leaf_started = leaf_start == 0;
+        if leaf_started {
+            if let Some(code) = ls_code.as_deref().filter(|code| !code.is_empty()) {
+                write!(w, "\x1b[{}m", code)?;
+            }
+        }
         for (char_idx, c) in line.char_indices() {
-            if char_indices.contains(&char_idx) {
+            if !leaf_started && char_idx >= leaf_start {
+                leaf_started = true;
+                if let Some(code) = ls_code.as_deref().filter(|code| !code.is_empty()) {
+                    write!(w, "\x1b[{}m", code)?;
+                }
+            }
+            if config.highlight_match && char_indices.contains(&char_idx) {
                 queue!(w, style::SetForegroundColor(Color::Red))?;
                 write!(w, "{}", c)?;
-                queue!(w, style::SetForegroundColor(base_color))?;
+                if leaf_started {
+                    if let Some(code) = ls_code.as_deref().filter(|code| !code.is_empty()) {
+                        write!(w, "\x1b[{}m", code)?;
+                    } else {
+                        queue!(w, style::SetForegroundColor(base_color))?;
+                    }
+                } else {
+                    queue!(w, style::SetForegroundColor(base_color))?;
+                }
             } else {
                 write!(w, "{}", c)?;
             }
+        }
+        if config.hyperlinks {
+            write!(w, "\x1b]8;;\x1b\\")?;
         }
         write!(w, "\r\n")?;
         queue!(w, style::SetAttribute(style::Attribute::Reset))?;
@@ -1057,7 +1331,11 @@ fn render<W: Write>(
         Ok(())
     };
 
-    let count_info = format!("{}/{}", total_results, total_len);
+    let count_info = if query.is_empty() {
+        format!("{0}/{0}", total_len)
+    } else {
+        format!("{}/{}", total_results, total_len)
+    };
     let info_width: usize = 30; // Fixed width for the count + dashes
     let dash_count = info_width.saturating_sub(count_info.len());
     let dashes: String = "─".repeat(dash_count);

@@ -252,6 +252,7 @@ dependencies = [
  "clap",
  "crossterm",
  "frizbee",
+ "fuzzy-rank",
  "libc",
  "rayon",
  "rusqlite",
@@ -267,6 +268,10 @@ dependencies = [
  "itertools",
  "raw-cpuid",
 ]
+
+[[package]]
+name = "fuzzy-rank"
+version = "0.1.0"
 
 [[package]]
 name = "hashbrown"
