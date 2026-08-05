@@ -14,14 +14,25 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 - Optional `--hyperlink` rendering using terminal OSC-8 `file://` links.
 - Visible paths use `LS_COLORS`-compatible directory, symlink, executable, and
   filename-pattern colors; file metadata is checked only for displayed rows.
+  Friz also appends `*` for executables, `@` for symlinks, `/` for directories,
+  `|` for FIFOs, `=` for sockets, `#` for block devices, and `%` for character
+  devices. Existing trailing directory separators are not duplicated.
 - Optional live source reloads that replace candidates while the picker is open.
-- Optimized `unearth --index "*" -H` sources read Unearth's per-root fast-start
-  snapshot. Its count and first 128 matching paths are loaded synchronously for
-  the initial frame; remaining records stream in `20,000`-path chunks.
-- Friz does not own or create persistent path data. Unearth owns snapshot
-  generation, atomic replacement, and purge. Friz falls back to direct SQLite
-  loading when a compatible snapshot is unavailable.
-- Parallel search and full-result sorting with `rayon`.
+  Unearth indexed sources are transparently invoked with `--index-if-watched`:
+  a clean watcher covering the requested root serves current SQLite rows, while
+  an absent, stopped, dirty, or non-covering watcher causes a filesystem scan.
+- Friz does not inspect watcher tables, SQLite, manifests, or deltas. For `-H`
+  sources it reads the versioned Unearth snapshot header and first 128 matching
+  path records for an immediate count and visible preview. Unearth exclusively
+  owns watcher coverage and persistence policy; its watched-index query or
+  fallback scan remains the authoritative candidate source.
+- The first authoritative Unearth result set is buffered in `20,000`-path chunks
+  and published atomically. The picker therefore keeps the advertised count and
+  then switches directly to the exact final count instead of visibly counting
+  upward as rows arrive.
+- Parallel search with `rayon`, retaining a bounded ranked prefix for interactive
+  navigation instead of sorting the entire matching corpus. The match count remains
+  exact even though only the best `256` results are retained in memory.
 - In-place terminal rendering with both default and `--reverse` layouts.
 - `jemalloc` as global allocator for high-churn workloads.
 
@@ -34,10 +45,30 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 ├── Cargo.toml
 ├── README.md
 └── src
-    └── main.rs
+    ├── app.rs
+    ├── config.rs
+    ├── display.rs
+    ├── lib.rs
+    ├── main.rs
+    ├── ranking.rs
+    ├── search.rs
+    ├── source.rs
+    ├── state.rs
+    ├── tests.rs
+    └── ui.rs
 ```
 
-- `src/main.rs`: Full application pipeline (arg parsing, stdin ingestion, background search, TUI rendering, key handling, and selection output).
+- `src/main.rs`: Minimal binary entrypoint that delegates to the library crate.
+- `src/lib.rs`: Crate modules, shared constants, allocator setup, and public run entrypoint.
+- `src/app.rs`: Application orchestration, source worker startup, terminal event loop, and query editing.
+- `src/config.rs`: CLI argument parsing and application configuration.
+- `src/display.rs`: `LS_COLORS` parsing, path metadata styles, basename handling, and OSC-8 file URIs.
+- `src/ranking.rs`: Bounded top-K ranking data structures and ordering logic.
+- `src/search.rs`: Parallel query execution, cancellation checks, and match-index calculation.
+- `src/source.rs`: Stdin/command ingestion, live refreshes, Unearth detection, and snapshot previews.
+- `src/state.rs`: Shared application state and synchronization primitives.
+- `src/ui.rs`: Terminal rendering and cleanup.
+- `src/tests.rs`: Cross-module unit tests for ranking, matching, display, and Unearth source behavior.
 
 ## Installation
 
@@ -70,8 +101,8 @@ friz --reverse --highlight-match --hyperlink --source unearth --index "*" -d -H 
 - `--header=<text>`: optional header line.
 - `--highlight-match` or `--match-red`: color query-matched characters red in visible rows.
 - `--hyperlink`: wrap visible absolute paths in terminal OSC-8 `file://` hyperlinks.
-- `--live-source`: re-run `--source` every 5 seconds and replace the candidate list.
-- `--refresh-source-once`: run one immediate source refresh, replace the candidate list once, then stop refreshing.
+- `--live-source`: refresh `--source` every 5 seconds and replace the candidate list. Unearth indexed sources repeat the watched-index-or-scan decision each time.
+- `--refresh-source-once`: perform one authoritative initial source read and stop. For Unearth indexed sources this uses the watched index when clean and otherwise scans immediately.
 - `--source-refresh-ms <N>` or `--source-refresh-ms=<N>`: set live source reload interval.
 - `--source <command> [args...]`: launch a command and use its stdout as the candidate stream.
 
@@ -83,33 +114,38 @@ Note: header parsing is currently `--header=<text>` form.
 - `Up` or `Ctrl+P`: move selection up.
 - `Down` or `Ctrl+N`: move selection down.
 - `Backspace`: delete one character.
-- `Ctrl+W`, `Ctrl+Backspace`, or `Ctrl+H`: delete previous segment up to `/` or space.
+- `Alt+Backspace`, `Ctrl+W`, `Ctrl+Backspace`, or `Ctrl+H`: delete previous segment up to `/` or space.
 
 ## Pipeline Order
 1. Parse CLI flags.
 2. Open `/dev/tty` for interactive input/output while preserving piped `stdin` or launching `--source`.
-3. For an optimized indexed Unearth source, read the snapshot header and first
-   128 selected paths before rendering; otherwise begin with an empty source.
-4. Reader thread streams the snapshot, SQLite fallback, or source lines into
-   chunk storage.
-5. Requested source refreshes begin only after initial indexed ingestion, so a
-   filesystem walk does not compete with cold snapshot/database reads.
+3. Load an available matching snapshot count and 128-path preview, then convert
+   optimized Unearth `--index` source commands to `--index-if-watched`,
+   preserving all filters and the requested root.
+4. Reader thread buffers command output into chunk storage, then publishes the
+   complete set atomically. Unearth queries its live index when a clean watcher
+   covers the root or scans the filesystem when it does not.
+5. Requested periodic source refreshes rerun the same authoritative command and
+   atomically replace the picker candidates after ingestion.
 6. Search thread recomputes matches when query/data versions change.
 7. Render loop updates the TUI when state version changes.
 8. On `Enter`, print the selected line and clean up terminal state.
 
 ## Implementation Notes
 - Shared state uses fine-grained `Mutex` + `AtomicUsize` fields to reduce lock contention.
-- Optimized Unearth sources use the versioned `<root-hash>.snapshot` beside
-  `~/.cache/unearth/index/unearth.db` (or the corresponding `$XDG_CACHE_HOME`
-  path). The snapshot header supplies final all/file/directory counts without
-  scanning SQLite.
+- Friz deliberately has no direct dependency on Unearth's SQLite schema.
+  `--index-if-watched` is the authoritative candidate integration API; the
+  stable snapshot header and first records provide only the startup preview.
 - The UI tracks advertised source count separately from loaded record count.
   Empty-query navigation is bounded by loaded records, while the first frame can
-  display the final `total/total` count immediately.
-- Snapshots contain hidden paths and are currently selected only for `-H` /
-  `--hidden` indexed sources. Other filter combinations use the SQLite fallback.
-- Search aborts stale work using atomic query version checks.
+  display the cached `total/total` count and preview paths immediately. The
+  atomic source publish replaces both with authoritative current data.
+- Search aborts stale work using atomic query version checks, including periodic
+  checks while scanning large chunks.
+- For non-empty queries, Friz keeps the best `256` ranked paths for rendering and
+  selection. The header still reports the total number of matching paths; this
+  bounded prefix is an intentional trade-off for responsive navigation on broad
+  queries.
 - Result ordering uses fuzzy-rank's exact-path pipeline: exact phrase,
   subphrase vector, exact coverage, ordered compound coverage, segment,
   position, caller score, insertions, depth, and path key. Source index resolves
