@@ -3,22 +3,23 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use crate::config::AppConfig;
 use crate::state::State;
-use crate::{
-    CHUNK_SIZE, FIRST_LIVE_CHUNK_SIZE, UNEARTH_INDEX_SNAPSHOT_MAGIC, UNEARTH_SNAPSHOT_PREVIEW_SIZE,
-};
+const CHUNK_SIZE: usize = 20_000;
+const FIRST_LIVE_CHUNK_SIZE: usize = 1_000;
+const UNEARTH_INDEX_SNAPSHOT_MAGIC: &[u8; 8] = b"UNRTHS01";
+const UNEARTH_SNAPSHOT_PREVIEW_SIZE: usize = 128;
+const MAX_SNAPSHOT_PATH_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn open_input_source(
     config: &AppConfig,
 ) -> io::Result<(Box<dyn Read + Send>, Option<Child>)> {
     if let Some(command) = &config.source_command {
-        let mut child = Command::new(&command[0])
+        let mut child = Command::new(source_program(command)?)
             .args(&command[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -39,7 +40,7 @@ pub(crate) fn open_input_source(
 }
 
 pub(crate) fn read_source_command(command: &[String]) -> io::Result<Vec<Arc<Vec<String>>>> {
-    let mut child = Command::new(&command[0])
+    let mut child = Command::new(source_program(command)?)
         .args(&command[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -59,12 +60,7 @@ pub(crate) fn read_source_command(command: &[String]) -> io::Result<Vec<Arc<Vec<
         if bytes_read == 0 {
             break;
         }
-        if line.ends_with('\n') {
-            line.pop();
-        }
-        if line.ends_with('\r') {
-            line.pop();
-        }
+        trim_line_ending(&mut line);
         local_batch.push(line.clone());
         if local_batch.len() >= CHUNK_SIZE {
             chunks.push(Arc::new(local_batch));
@@ -74,52 +70,58 @@ pub(crate) fn read_source_command(command: &[String]) -> io::Result<Vec<Arc<Vec<
     if !local_batch.is_empty() {
         chunks.push(Arc::new(local_batch));
     }
-    let _ = child.wait();
+    ensure_child_success(child.wait()?, command)?;
     Ok(chunks)
 }
 
-fn publish_source_chunk_with_repaint(state: &State, chunk: Vec<String>, repaint: bool) {
-    let chunk_len = chunk.len();
-    if chunk_len == 0 {
-        return;
-    }
-
-    {
-        let mut chunks = state.chunks.lock().unwrap();
-        chunks.push(Arc::new(chunk));
-    }
-    let loaded_len = state.loaded_len.fetch_add(chunk_len, Ordering::SeqCst) + chunk_len;
-    state.total_len.fetch_max(loaded_len, Ordering::SeqCst);
-
-    if !state.query.lock().unwrap().is_empty() {
-        state.query_version.fetch_add(1, Ordering::SeqCst);
-    }
-    if repaint {
-        state.ui_version.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
 pub(crate) fn publish_source_chunk(state: &State, chunk: Vec<String>) {
-    publish_source_chunk_with_repaint(state, chunk, true);
+    state.append_chunk(chunk, true);
 }
 
 pub(crate) fn replace_source_chunks(state: &State, chunks: Vec<Arc<Vec<String>>>) {
-    let total_len: usize = chunks.iter().map(|chunk| chunk.len()).sum();
-    {
-        let mut state_chunks = state.chunks.lock().unwrap();
-        *state_chunks = chunks;
+    state.replace_chunks(chunks);
+}
+
+pub(crate) fn stream_input(
+    input_source: Box<dyn Read + Send>,
+    source_child: Option<Child>,
+    state: &State,
+) -> io::Result<()> {
+    let mut reader = BufReader::with_capacity(1024 * 1024, input_source);
+    let mut source_child = source_child;
+    let mut local_batch = Vec::with_capacity(CHUNK_SIZE);
+    let mut line = String::new();
+
+    loop {
+        let bytes_read = reader.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break;
+        }
+
+        trim_line_ending(&mut line);
+        local_batch.push(line.clone());
+        line.clear();
+
+        if local_batch.len() >= CHUNK_SIZE {
+            publish_source_chunk(state, local_batch);
+            local_batch = Vec::with_capacity(CHUNK_SIZE);
+        }
     }
-    state.total_len.store(total_len, Ordering::SeqCst);
-    state.loaded_len.store(total_len, Ordering::SeqCst);
-    state.selection_index.store(0, Ordering::SeqCst);
-    if !state.query.lock().unwrap().is_empty() {
-        state.query_version.fetch_add(1, Ordering::SeqCst);
+
+    publish_source_chunk(state, local_batch);
+    if let Some(mut child) = source_child.take() {
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "source command exited with {status}"
+            )));
+        }
     }
-    state.ui_version.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 pub(crate) fn stream_first_source_command(command: &[String], state: &State) -> io::Result<()> {
-    let mut child = Command::new(&command[0])
+    let mut child = Command::new(source_program(command)?)
         .args(&command[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -132,14 +134,7 @@ pub(crate) fn stream_first_source_command(command: &[String], state: &State) -> 
     let mut local_batch = Vec::with_capacity(FIRST_LIVE_CHUNK_SIZE);
     let mut line = String::new();
 
-    {
-        let mut chunks = state.chunks.lock().unwrap();
-        chunks.clear();
-    }
-    state.total_len.store(0, Ordering::SeqCst);
-    state.loaded_len.store(0, Ordering::SeqCst);
-    state.selection_index.store(0, Ordering::SeqCst);
-    state.ui_version.fetch_add(1, Ordering::SeqCst);
+    state.reset_chunks();
 
     loop {
         line.clear();
@@ -147,12 +142,7 @@ pub(crate) fn stream_first_source_command(command: &[String], state: &State) -> 
         if bytes_read == 0 {
             break;
         }
-        if line.ends_with('\n') {
-            line.pop();
-        }
-        if line.ends_with('\r') {
-            line.pop();
-        }
+        trim_line_ending(&mut line);
         local_batch.push(line.clone());
         if local_batch.len() >= FIRST_LIVE_CHUNK_SIZE {
             publish_source_chunk(state, local_batch);
@@ -160,8 +150,36 @@ pub(crate) fn stream_first_source_command(command: &[String], state: &State) -> 
         }
     }
     publish_source_chunk(state, local_batch);
-    let _ = child.wait();
+    ensure_child_success(child.wait()?, command)?;
     Ok(())
+}
+
+fn ensure_child_success(status: std::process::ExitStatus, command: &[String]) -> io::Result<()> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "source command {:?} exited with {status}",
+            command.first().map(String::as_str).unwrap_or("<empty>")
+        )))
+    }
+}
+
+fn source_program(command: &[String]) -> io::Result<&str> {
+    command
+        .first()
+        .map(String::as_str)
+        .filter(|program| !program.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source command is empty"))
+}
+
+fn trim_line_ending(line: &mut String) {
+    if line.ends_with('\n') {
+        line.pop();
+    }
+    if line.ends_with('\r') {
+        line.pop();
+    }
 }
 
 #[derive(Clone)]
@@ -178,11 +196,19 @@ pub(crate) struct UnearthSnapshotPreview {
     pub(crate) paths: Vec<String>,
 }
 
-fn is_flag_with_value(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--color" | "--source-refresh-ms" | "--height" | "--header"
-    )
+fn option_value_count(arg: &str) -> usize {
+    if arg.starts_with("--sort=") {
+        return 1;
+    }
+    if arg.contains('=') {
+        return 0;
+    }
+    match arg {
+        "--color" | "--path" | "--timeout" | "--limit" | "--threads" | "--recent"
+        | "--watch-metrics" => 1,
+        "--sort" => 2,
+        _ => 0,
+    }
 }
 
 pub(crate) fn detect_unearth_index_source(command: &[String]) -> Option<UnearthIndexSource> {
@@ -199,18 +225,34 @@ pub(crate) fn detect_unearth_index_source(command: &[String]) -> Option<UnearthI
     }
 
     let mut positionals = Vec::new();
-    let mut skip_next = false;
+    let mut explicit_path = None;
+    let mut skip_values = 0;
+    let mut capture_path = false;
     let mut dirs_only = false;
     let mut files_only = false;
     let mut include_hidden = false;
 
     for arg in command.iter().skip(1) {
-        if skip_next {
-            skip_next = false;
+        if skip_values > 0 {
+            skip_values -= 1;
+            if capture_path {
+                explicit_path = Some(arg.clone());
+                capture_path = false;
+            }
             continue;
         }
-        if is_flag_with_value(arg) {
-            skip_next = true;
+        if let Some(path) = arg.strip_prefix("--path=") {
+            explicit_path = Some(path.to_string());
+            continue;
+        }
+        if arg == "--path" {
+            skip_values = 1;
+            capture_path = true;
+            continue;
+        }
+        let value_count = option_value_count(arg);
+        if value_count > 0 {
+            skip_values = value_count;
             continue;
         }
         if arg == "--dir" || arg == "-d" {
@@ -235,7 +277,11 @@ pub(crate) fn detect_unearth_index_source(command: &[String]) -> Option<UnearthI
     if positionals.first().map(String::as_str) != Some("*") {
         return None;
     }
-    let root = normalize_unearth_root(positionals.get(1).map(String::as_str).unwrap_or("."));
+    let root_arg = explicit_path
+        .as_deref()
+        .or_else(|| positionals.get(1).map(String::as_str))
+        .unwrap_or(".");
+    let root = normalize_unearth_root(root_arg);
     Some(UnearthIndexSource {
         command_key: command.to_vec(),
         root,
@@ -327,7 +373,11 @@ pub(crate) fn read_unearth_snapshot_preview(
         return None;
     }
 
-    let mut stored_root = vec![0u8; read_u32(&mut reader).ok()? as usize];
+    let stored_root_len = read_u32(&mut reader).ok()? as usize;
+    if stored_root_len != source.root.len() {
+        return None;
+    }
+    let mut stored_root = vec![0u8; stored_root_len];
     reader.read_exact(&mut stored_root).ok()?;
     if stored_root != source.root.as_bytes() {
         return None;
@@ -351,6 +401,9 @@ pub(crate) fn read_unearth_snapshot_preview(
             Err(_) => return None,
         }
         let path_len = read_u32(&mut reader).ok()? as usize;
+        if path_len > MAX_SNAPSHOT_PATH_BYTES {
+            return None;
+        }
         let mut path = vec![0u8; path_len];
         reader.read_exact(&mut path).ok()?;
         if snapshot_kind_matches(source, kind[0]) {
@@ -385,12 +438,15 @@ pub(crate) fn watched_unearth_command(source: &UnearthIndexSource) -> Vec<String
 pub(crate) fn run_optimized_source_refreshes(
     source: &UnearthIndexSource,
     state: &State,
-    _refresh_once: bool,
+    refresh_once: bool,
     refresh_interval: Option<Duration>,
 ) {
     let command = watched_unearth_command(source);
     if let Ok(chunks) = read_source_command(&command) {
         replace_source_chunks(state, chunks);
+    }
+    if refresh_once {
+        return;
     }
     // The initial authoritative read satisfies --refresh-source-once. A periodic
     // source repeats Unearth's watched-index-or-scan decision each interval.
@@ -402,24 +458,121 @@ pub(crate) fn run_optimized_source_refreshes(
     }
 }
 
-pub(crate) fn chunk_offsets(chunks: &[Arc<Vec<String>>]) -> Vec<usize> {
-    let mut offsets = Vec::with_capacity(chunks.len());
-    let mut next = 0usize;
-    for chunk in chunks {
-        offsets.push(next);
-        next = next.saturating_add(chunk.len());
-    }
-    offsets
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(crate) fn line_at_global_index(chunks: &[Arc<Vec<String>>], global_idx: usize) -> Option<&str> {
-    let mut base = 0usize;
-    for chunk in chunks {
-        let next = base.saturating_add(chunk.len());
-        if global_idx < next {
-            return chunk.get(global_idx - base).map(String::as_str);
-        }
-        base = next;
+    #[test]
+    fn unearth_index_sources_use_watched_index_with_scan_fallback() {
+        let command = vec![
+            "unearth".to_string(),
+            "--index".to_string(),
+            "*".to_string(),
+            "-d".to_string(),
+            "-H".to_string(),
+            "/home/lewis".to_string(),
+        ];
+        let source = detect_unearth_index_source(&command).expect("indexed Unearth source");
+
+        assert_eq!(
+            watched_unearth_command(&source),
+            vec![
+                "unearth",
+                "--index-if-watched",
+                "*",
+                "-d",
+                "-H",
+                "/home/lewis"
+            ]
+        );
     }
-    None
+
+    #[test]
+    fn explicit_index_if_watched_is_preserved() {
+        let command = vec![
+            "unearth".to_string(),
+            "--index-if-watched".to_string(),
+            "*".to_string(),
+            "/tmp".to_string(),
+        ];
+        let source = detect_unearth_index_source(&command).expect("watched Unearth source");
+
+        assert_eq!(watched_unearth_command(&source), command);
+    }
+
+    #[test]
+    fn unearth_option_values_are_not_mistaken_for_the_search_root() {
+        let command = vec![
+            "unearth".to_string(),
+            "--index".to_string(),
+            "*".to_string(),
+            "--limit".to_string(),
+            "100".to_string(),
+            "--sort".to_string(),
+            "name".to_string(),
+            "asc".to_string(),
+            "--path".to_string(),
+            "/tmp".to_string(),
+            "-H".to_string(),
+        ];
+        let source = detect_unearth_index_source(&command).expect("indexed Unearth source");
+
+        assert_eq!(source.root, "/tmp");
+    }
+
+    #[test]
+    fn snapshot_header_provides_the_requested_type_count() {
+        let source = UnearthIndexSource {
+            command_key: Vec::new(),
+            root: "/example".to_string(),
+            dirs_only: true,
+            files_only: false,
+            include_hidden: true,
+        };
+        let mut snapshot = Vec::new();
+        snapshot.extend_from_slice(UNEARTH_INDEX_SNAPSHOT_MAGIC);
+        snapshot.extend_from_slice(&(source.root.len() as u32).to_le_bytes());
+        snapshot.extend_from_slice(source.root.as_bytes());
+        snapshot.extend_from_slice(&30u64.to_le_bytes());
+        snapshot.extend_from_slice(&20u64.to_le_bytes());
+        snapshot.extend_from_slice(&10u64.to_le_bytes());
+        snapshot.push(0);
+        snapshot.extend_from_slice(&17u32.to_le_bytes());
+        snapshot.extend_from_slice(b"/example/file.txt");
+        snapshot.push(1);
+        snapshot.extend_from_slice(&13u32.to_le_bytes());
+        snapshot.extend_from_slice(b"/example/dir/");
+
+        let preview =
+            read_unearth_snapshot_preview(&snapshot[..], &source).expect("snapshot preview");
+        assert_eq!(preview.total_len, 10);
+        assert_eq!(preview.paths, ["/example/dir/"]);
+    }
+
+    #[test]
+    fn corrupt_snapshot_lengths_are_rejected_before_allocation() {
+        let source = UnearthIndexSource {
+            command_key: Vec::new(),
+            root: "/example".to_string(),
+            dirs_only: false,
+            files_only: false,
+            include_hidden: true,
+        };
+        let mut snapshot = Vec::new();
+        snapshot.extend_from_slice(UNEARTH_INDEX_SNAPSHOT_MAGIC);
+        snapshot.extend_from_slice(&u32::MAX.to_le_bytes());
+
+        assert!(read_unearth_snapshot_preview(&snapshot[..], &source).is_none());
+    }
+
+    #[test]
+    fn failed_source_commands_do_not_publish_partial_output() {
+        let command = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf 'partial\\n'; exit 3".to_string(),
+        ];
+        assert!(read_source_command(&command).is_err());
+        assert!(read_source_command(&[]).is_err());
+    }
 }

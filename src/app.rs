@@ -1,35 +1,31 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter};
+use std::io::{self, BufWriter};
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crossterm::{
-    cursor, event,
-    event::{Event, KeyCode, KeyEvent, KeyModifiers},
-    execute, terminal,
-    terminal::DisableLineWrap,
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config;
 use crate::search;
 use crate::source;
-use crate::source::line_at_global_index;
 use crate::state::State;
 use crate::ui;
-use crate::CHUNK_SIZE;
 
 pub(crate) fn run() -> io::Result<()> {
     let app_config = config::parse_args();
 
     let tty_in = File::open("/dev/tty")?;
     let tty_out_file = File::options().write(true).open("/dev/tty")?;
-    let live_source = app_config
-        .source_command
-        .as_ref()
-        .zip(app_config.source_refresh);
+    let live_source = if app_config.source_refresh_once {
+        None
+    } else {
+        app_config
+            .source_command
+            .as_ref()
+            .zip(app_config.source_refresh)
+    };
     let refresh_once_source = app_config
         .source_command
         .as_ref()
@@ -59,25 +55,16 @@ pub(crate) fn run() -> io::Result<()> {
     } else {
         None
     };
-    unsafe {
-        libc::dup2(tty_in.as_raw_fd(), io::stdin().as_raw_fd());
+    if unsafe { libc::dup2(tty_in.as_raw_fd(), io::stdin().as_raw_fd()) } < 0 {
+        return Err(io::Error::last_os_error());
     }
 
-    let mut tty_out = BufWriter::with_capacity(8192, tty_out_file);
+    let state = Arc::new(State::new(
+        initial_chunks,
+        initial_total_len,
+        initial_loaded_len,
+    ));
 
-    let state = Arc::new(State {
-        chunks: Mutex::new(initial_chunks),
-        total_len: AtomicUsize::new(initial_total_len),
-        loaded_len: AtomicUsize::new(initial_loaded_len),
-        query: Mutex::new(String::new()),
-        matches: Mutex::new(Arc::new(Vec::new())),
-        match_count: AtomicUsize::new(0),
-        selection_index: AtomicUsize::new(0),
-        ui_version: AtomicUsize::new(1),
-        query_version: AtomicUsize::new(0),
-    });
-
-    // 2. BACKGROUND READER (Hyper-Optimized Allocations)
     let state_reader = Arc::clone(&state);
     if let Some(source) = optimized_unearth_source {
         let refresh_interval = app_config.source_refresh;
@@ -109,94 +96,23 @@ pub(crate) fn run() -> io::Result<()> {
         });
     } else if let Some((input_source, source_child)) = input_source {
         thread::spawn(move || {
-            let mut reader = BufReader::with_capacity(1024 * 1024, input_source);
-            let mut source_child = source_child;
-            let mut local_batch = Vec::with_capacity(CHUNK_SIZE);
-            let mut line = String::new();
-
-            while let Ok(bytes_read) = reader.read_line(&mut line) {
-                if bytes_read == 0 {
-                    break;
-                }
-
-                if line.ends_with('\n') {
-                    line.pop();
-                }
-                if line.ends_with('\r') {
-                    line.pop();
-                }
-
-                local_batch.push(line.clone());
-                line.clear();
-
-                if local_batch.len() >= CHUNK_SIZE {
-                    source::publish_source_chunk(&state_reader, local_batch);
-                    local_batch = Vec::with_capacity(CHUNK_SIZE);
-                }
-            }
-
-            source::publish_source_chunk(&state_reader, local_batch);
-            if let Some(mut child) = source_child.take() {
-                let _ = child.wait();
-            }
+            let _ = source::stream_input(input_source, source_child, &state_reader);
         });
     }
 
-    search::spawn(Arc::clone(&state));
+    search::spawn(Arc::clone(&state), app_config.highlight_match);
 
-    // 4. TUI SETUP WITH ANCHOR FIX
-    terminal::enable_raw_mode()?;
-    execute!(tty_out, cursor::Hide, DisableLineWrap)?;
-
-    let mut last_rendered_height = 0;
+    let tty_out = BufWriter::with_capacity(8192, tty_out_file);
+    let mut terminal = ui::TerminalSession::start(tty_out)?;
     let mut last_rendered_version = 0;
 
-    // 5. EVENT LOOP
     loop {
-        let version = {
-            let total_results = {
-                let q = state.query.lock().unwrap();
-                if q.is_empty() {
-                    state.loaded_len.load(Ordering::SeqCst)
-                } else {
-                    state.matches.lock().unwrap().len()
-                }
-            };
-            let mut sel = state.selection_index.load(Ordering::SeqCst);
-            if total_results > 0 && sel >= total_results {
-                sel = total_results.saturating_sub(1);
-                state.selection_index.store(sel, Ordering::SeqCst);
-                state.ui_version.fetch_add(1, Ordering::SeqCst);
-            }
-            state.ui_version.load(Ordering::SeqCst)
-        };
+        state.clamp_selection();
+        let version = state.ui_version();
 
         if version != last_rendered_version {
-            let (q, sel, matches, chunks, total_len, loaded_len) = {
-                let q_val = state.query.lock().unwrap().clone();
-                let matches_val = Arc::clone(&*state.matches.lock().unwrap());
-                let chunks_val = state.chunks.lock().unwrap().clone();
-                (
-                    q_val,
-                    state.selection_index.load(Ordering::SeqCst),
-                    matches_val,
-                    chunks_val,
-                    state.total_len.load(Ordering::SeqCst),
-                    state.loaded_len.load(Ordering::SeqCst),
-                )
-            };
-            last_rendered_height = ui::render(
-                &mut tty_out,
-                &q,
-                sel,
-                &matches,
-                &chunks,
-                total_len,
-                loaded_len,
-                state.match_count.load(Ordering::SeqCst),
-                last_rendered_height,
-                &app_config,
-            )?;
+            let snapshot = state.view_snapshot();
+            terminal.render(&snapshot, &app_config)?;
             last_rendered_version = version;
         }
 
@@ -208,117 +124,40 @@ pub(crate) fn run() -> io::Result<()> {
                 {
                     match (code, modifiers) {
                         (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                            ui::cleanup(&mut tty_out, last_rendered_height)?;
+                            terminal.restore()?;
                             return Ok(());
                         }
                         (KeyCode::Enter, _) => {
-                            let (q, matches, chunks) = {
-                                (
-                                    state.query.lock().unwrap().clone(),
-                                    Arc::clone(&*state.matches.lock().unwrap()),
-                                    state.chunks.lock().unwrap().clone(),
-                                )
-                            };
-                            let total_results = if q.is_empty() {
-                                state.loaded_len.load(Ordering::SeqCst)
-                            } else {
-                                matches.len()
-                            };
-                            let sel = state.selection_index.load(Ordering::SeqCst);
-
-                            if total_results > 0 && sel < total_results {
-                                let global_idx = if q.is_empty() {
-                                    sel
-                                } else {
-                                    matches[sel].index as usize
-                                };
-                                let Some(selected) =
-                                    line_at_global_index(&chunks, global_idx).map(str::to_string)
-                                else {
-                                    continue;
-                                };
-
-                                ui::cleanup(&mut tty_out, last_rendered_height)?;
+                            if let Some(selected) = state.selected_path() {
+                                terminal.restore()?;
                                 println!("{}", selected);
                                 return Ok(());
                             }
                         }
                         (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
-                            let total_results = {
-                                let q = state.query.lock().unwrap();
-                                if q.is_empty() {
-                                    state.loaded_len.load(Ordering::SeqCst)
-                                } else {
-                                    state.matches.lock().unwrap().len()
-                                }
-                            };
-                            let sel = state.selection_index.load(Ordering::SeqCst);
-                            if app_config.reverse {
-                                if sel > 0 {
-                                    state.selection_index.store(sel - 1, Ordering::SeqCst);
-                                    state.ui_version.fetch_add(1, Ordering::SeqCst);
-                                }
-                            } else {
-                                if sel + 1 < total_results {
-                                    state.selection_index.store(sel + 1, Ordering::SeqCst);
-                                    state.ui_version.fetch_add(1, Ordering::SeqCst);
-                                }
-                            }
+                            let delta = if app_config.reverse { -1 } else { 1 };
+                            state.move_selection(delta);
                         }
                         (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
-                            let total_results = {
-                                let q = state.query.lock().unwrap();
-                                if q.is_empty() {
-                                    state.loaded_len.load(Ordering::SeqCst)
-                                } else {
-                                    state.matches.lock().unwrap().len()
-                                }
-                            };
-                            let sel = state.selection_index.load(Ordering::SeqCst);
-                            if app_config.reverse {
-                                if sel + 1 < total_results {
-                                    state.selection_index.store(sel + 1, Ordering::SeqCst);
-                                    state.ui_version.fetch_add(1, Ordering::SeqCst);
-                                }
-                            } else {
-                                if sel > 0 {
-                                    state.selection_index.store(sel - 1, Ordering::SeqCst);
-                                    state.ui_version.fetch_add(1, Ordering::SeqCst);
-                                }
-                            }
+                            let delta = if app_config.reverse { 1 } else { -1 };
+                            state.move_selection(delta);
                         }
                         (KeyCode::Backspace, KeyModifiers::CONTROL)
                         | (KeyCode::Backspace, KeyModifiers::ALT)
                         | (KeyCode::Char('w'), KeyModifiers::CONTROL)
                         | (KeyCode::Char('h'), KeyModifiers::CONTROL) => {
-                            let mut q = state.query.lock().unwrap();
-                            let mut new_query = q
-                                .trim_end_matches(|c: char| c == '/' || c == ' ')
-                                .to_string();
-                            if let Some(last_pos) = new_query.rfind(|c: char| c == '/' || c == ' ')
-                            {
-                                new_query.truncate(last_pos + 1);
-                                *q = new_query;
-                            } else {
-                                q.clear();
-                            }
-                            state.query_version.fetch_add(1, Ordering::SeqCst);
-                            state.ui_version.fetch_add(1, Ordering::SeqCst);
+                            state.delete_previous_segment();
                         }
                         (KeyCode::Backspace, _) => {
-                            let mut q = state.query.lock().unwrap();
-                            q.pop();
-                            state.query_version.fetch_add(1, Ordering::SeqCst);
-                            state.ui_version.fetch_add(1, Ordering::SeqCst);
+                            state.update_query(|query| {
+                                query.pop();
+                            });
                         }
                         (KeyCode::Char(c), m)
                             if !m.contains(KeyModifiers::CONTROL)
                                 && !m.contains(KeyModifiers::ALT) =>
                         {
-                            let mut q = state.query.lock().unwrap();
-                            q.push(c);
-                            state.query_version.fetch_add(1, Ordering::SeqCst);
-                            state.ui_version.fetch_add(1, Ordering::SeqCst);
+                            state.update_query(|query| query.push(c));
                         }
                         _ => {}
                     }

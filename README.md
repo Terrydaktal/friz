@@ -11,6 +11,7 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 - Progressive ingestion of large inputs in `20,000`-line chunks.
 - Optional `--source` mode that launches a command and reads its stdout.
 - Optional `--highlight-match`/`--match-red` rendering for visible query matches.
+  Highlight offsets remain correct for Unicode case folding.
 - Optional `--hyperlink` rendering using terminal OSC-8 `file://` links.
 - Visible paths use `LS_COLORS`-compatible directory, symlink, executable, and
   filename-pattern colors; file metadata is checked only for displayed rows.
@@ -34,6 +35,9 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
   navigation instead of sorting the entire matching corpus. The match count remains
   exact even though only the best `256` results are retained in memory.
 - In-place terminal rendering with both default and `--reverse` layouts.
+- Control characters in paths, headers, and queries are escaped before display
+  so candidate text cannot inject terminal commands. The original selected line
+  is still printed unchanged.
 - `jemalloc` as global allocator for high-churn workloads.
 
 ## Project Structure
@@ -47,34 +51,30 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 └── src
     ├── app.rs
     ├── config.rs
-    ├── display.rs
     ├── lib.rs
     ├── main.rs
-    ├── ranking.rs
     ├── search.rs
     ├── source.rs
     ├── state.rs
-    ├── tests.rs
     └── ui.rs
 ```
 
 - `src/main.rs`: Minimal binary entrypoint that delegates to the library crate.
-- `src/lib.rs`: Crate modules, shared constants, allocator setup, and public run entrypoint.
-- `src/app.rs`: Application orchestration, source worker startup, terminal event loop, and query editing.
-- `src/config.rs`: CLI argument parsing and application configuration.
-- `src/display.rs`: `LS_COLORS` parsing, path metadata styles, basename handling, and OSC-8 file URIs.
-- `src/ranking.rs`: Bounded top-K ranking data structures and ordering logic.
-- `src/search.rs`: Parallel query execution, cancellation checks, and match-index calculation.
+- `src/lib.rs`: Crate modules, allocator setup, and public run entrypoint.
+- `src/app.rs`: Application orchestration, source worker startup, terminal event loop, and input routing.
+- `src/config.rs`: CLI argument parsing, application configuration, and `LS_COLORS` settings.
+- `src/search.rs`: Parallel query execution, bounded top-K ranking, cancellation checks, and match-index calculation.
 - `src/source.rs`: Stdin/command ingestion, live refreshes, Unearth detection, and snapshot previews.
-- `src/state.rs`: Shared application state and synchronization primitives.
-- `src/ui.rs`: Terminal rendering and cleanup.
-- `src/tests.rs`: Cross-module unit tests for ranking, matching, display, and Unearth source behavior.
+- `src/state.rs`: Coherent shared state, query editing, selection, and versioned render/search snapshots.
+- `src/ui.rs`: Terminal lifecycle, bounded layout, safe path rendering, metadata styling, `LS_COLORS`, and OSC-8 links.
+
+Tests are colocated with their implementation modules under `#[cfg(test)]` blocks.
 
 ## Installation
 
 ```bash
 cargo build --release
-cp target/release/friz ~/.local/bin/friz
+ln -sfn "$PWD/target/release/friz" "$HOME/.local/bin/friz"
 ```
 
 ## Inputs and Outputs
@@ -97,12 +97,12 @@ friz --reverse --highlight-match --hyperlink --source unearth --index "*" -d -H 
 
 ## CLI Options
 - `--reverse`: top-down layout (prompt first, results below).
-- `--height <N>` or `--height=<N>`: list height as percent of terminal height (`40` and `40%` are both accepted).
+- `--height <N>` or `--height=<N>`: total menu height as a percentage of terminal height (`40` and `40%` are both accepted). Values are clamped to `0`–`100`, and the prompt, count, and optional header are included in the height.
 - `--header=<text>`: optional header line.
 - `--highlight-match` or `--match-red`: color query-matched characters red in visible rows.
 - `--hyperlink`: wrap visible absolute paths in terminal OSC-8 `file://` hyperlinks.
 - `--live-source`: refresh `--source` every 5 seconds and replace the candidate list. Unearth indexed sources repeat the watched-index-or-scan decision each time.
-- `--refresh-source-once`: perform one authoritative initial source read and stop. For Unearth indexed sources this uses the watched index when clean and otherwise scans immediately.
+- `--refresh-source-once`: perform one authoritative initial source read and stop. It takes precedence if combined with a periodic refresh option. For Unearth indexed sources this uses the watched index when clean and otherwise scans immediately.
 - `--source-refresh-ms <N>` or `--source-refresh-ms=<N>`: set live source reload interval.
 - `--source <command> [args...]`: launch a command and use its stdout as the candidate stream.
 
@@ -122,7 +122,7 @@ Note: header parsing is currently `--header=<text>` form.
 3. Load an available matching snapshot count and 128-path preview, then convert
    optimized Unearth `--index` source commands to `--index-if-watched`,
    preserving all filters and the requested root.
-4. Reader thread buffers command output into chunk storage, then publishes the
+4. Reader thread buffers command output in `source.rs` into chunk storage, then publishes the
    complete set atomically. Unearth queries its live index when a clean watcher
    covers the root or scans the filesystem when it does not.
 5. Requested periodic source refreshes rerun the same authoritative command and
@@ -132,7 +132,9 @@ Note: header parsing is currently `--header=<text>` form.
 8. On `Enter`, print the selected line and clean up terminal state.
 
 ## Implementation Notes
-- Shared state uses fine-grained `Mutex` + `AtomicUsize` fields to reduce lock contention.
+- UI-visible state is protected by one short-held mutex so paths, matches, counts,
+  and selection are captured as one coherent generation. Atomic UI and search
+  versions retain lock-free repaint checks and hot-loop cancellation.
 - Friz deliberately has no direct dependency on Unearth's SQLite schema.
   `--index-if-watched` is the authoritative candidate integration API; the
   stable snapshot header and first records provide only the startup preview.
@@ -140,8 +142,9 @@ Note: header parsing is currently `--header=<text>` form.
   Empty-query navigation is bounded by loaded records, while the first frame can
   display the cached `total/total` count and preview paths immediately. The
   atomic source publish replaces both with authoritative current data.
-- Search aborts stale work using atomic query version checks, including periodic
-  checks while scanning large chunks.
+- Search aborts stale work using atomic generation checks, including periodic
+  checks while scanning large chunks. Source replacement invalidates old matches
+  before new paths become selectable.
 - For non-empty queries, Friz keeps the best `256` ranked paths for rendering and
   selection. The header still reports the total number of matching paths; this
   bounded prefix is an intentional trade-off for responsive navigation on broad
@@ -151,4 +154,8 @@ Note: header parsing is currently `--header=<text>` form.
   position, caller score, insertions, depth, and path key. Source index resolves
   duplicate-path ties. Trailing path separators do not create empty basename
   components or increase ranked path depth.
-- Rendering clears previous frame by tracked height to avoid progressive frame stacking.
+- A terminal-session guard restores raw mode, cursor visibility, and line wrapping
+  on normal exits and I/O errors. Rendering clears the previous frame by tracked
+  height to avoid progressive frame stacking.
+- Snapshot decoding validates root and path lengths before allocation; failed
+  periodic source commands leave the last successful candidate set in place.

@@ -1,16 +1,328 @@
-use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::MatchIndices;
+pub(crate) type Chunks = Vec<Arc<Vec<String>>>;
+
+pub(crate) struct MatchedPath {
+    pub(crate) index: usize,
+    pub(crate) indices: Vec<usize>,
+}
+
+struct StateData {
+    chunks: Chunks,
+    total_len: usize,
+    loaded_len: usize,
+    query: String,
+    matches: Arc<Vec<MatchedPath>>,
+    match_count: usize,
+    selection_index: usize,
+}
 
 pub(crate) struct State {
-    pub(crate) chunks: Mutex<Vec<Arc<Vec<String>>>>,
-    pub(crate) total_len: AtomicUsize,
-    pub(crate) loaded_len: AtomicUsize,
-    pub(crate) query: Mutex<String>,
-    pub(crate) matches: Mutex<Arc<Vec<MatchIndices>>>,
-    pub(crate) match_count: AtomicUsize,
-    pub(crate) selection_index: AtomicUsize,
-    pub(crate) ui_version: AtomicUsize,
-    pub(crate) query_version: AtomicUsize,
+    data: Mutex<StateData>,
+    ui_version: AtomicUsize,
+    search_version: AtomicUsize,
+}
+
+pub(crate) struct ViewSnapshot {
+    pub(crate) query: String,
+    pub(crate) selection_index: usize,
+    pub(crate) matches: Arc<Vec<MatchedPath>>,
+    pub(crate) chunks: Chunks,
+    pub(crate) total_len: usize,
+    pub(crate) loaded_len: usize,
+    pub(crate) match_count: usize,
+}
+
+impl ViewSnapshot {
+    pub(crate) fn is_searching(&self) -> bool {
+        query_has_terms(&self.query)
+    }
+
+    pub(crate) fn line_at(&self, global_index: usize) -> Option<&str> {
+        line_at(&self.chunks, global_index)
+    }
+}
+
+impl State {
+    pub(crate) fn new(chunks: Chunks, total_len: usize, loaded_len: usize) -> Self {
+        Self {
+            data: Mutex::new(StateData {
+                chunks,
+                total_len,
+                loaded_len,
+                query: String::new(),
+                matches: Arc::new(Vec::new()),
+                match_count: 0,
+                selection_index: 0,
+            }),
+            ui_version: AtomicUsize::new(1),
+            search_version: AtomicUsize::new(1),
+        }
+    }
+
+    fn data(&self) -> MutexGuard<'_, StateData> {
+        self.data
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn view_snapshot(&self) -> ViewSnapshot {
+        let data = self.data();
+        ViewSnapshot {
+            query: data.query.clone(),
+            selection_index: data.selection_index,
+            matches: Arc::clone(&data.matches),
+            chunks: data.chunks.clone(),
+            total_len: data.total_len,
+            loaded_len: data.loaded_len,
+            match_count: data.match_count,
+        }
+    }
+
+    pub(crate) fn search_snapshot(&self) -> (String, Chunks) {
+        let data = self.data();
+        (data.query.clone(), data.chunks.clone())
+    }
+
+    pub(crate) fn search_version(&self) -> usize {
+        self.search_version.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn search_version_relaxed(&self) -> usize {
+        self.search_version.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn ui_version(&self) -> usize {
+        self.ui_version.load(Ordering::SeqCst)
+    }
+
+    fn touch_ui(&self) {
+        self.ui_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn invalidate_search(&self, data: &mut StateData) {
+        data.matches = Arc::new(Vec::new());
+        data.match_count = 0;
+        data.selection_index = 0;
+        self.search_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn update_query(&self, update: impl FnOnce(&mut String)) {
+        let mut data = self.data();
+        update(&mut data.query);
+        self.invalidate_search(&mut data);
+        drop(data);
+        self.touch_ui();
+    }
+
+    pub(crate) fn delete_previous_segment(&self) {
+        self.update_query(|query| {
+            let mut new_query = query.trim_end_matches(['/', ' ']).to_string();
+            if let Some(last_pos) = new_query.rfind(['/', ' ']) {
+                new_query.truncate(last_pos + 1);
+                *query = new_query;
+            } else {
+                query.clear();
+            }
+        });
+    }
+
+    pub(crate) fn clamp_selection(&self) {
+        let mut data = self.data();
+        let result_count = result_count(&data);
+        if result_count > 0 && data.selection_index >= result_count {
+            data.selection_index = result_count - 1;
+            drop(data);
+            self.touch_ui();
+        }
+    }
+
+    pub(crate) fn move_selection(&self, delta: isize) {
+        let mut data = self.data();
+        let result_count = result_count(&data);
+        let Some(next) = data.selection_index.checked_add_signed(delta) else {
+            return;
+        };
+        if next < result_count && next != data.selection_index {
+            data.selection_index = next;
+            drop(data);
+            self.touch_ui();
+        }
+    }
+
+    pub(crate) fn selected_path(&self) -> Option<String> {
+        let data = self.data();
+        let result_count = result_count(&data);
+        if data.selection_index >= result_count {
+            return None;
+        }
+        let global_index = if !query_has_terms(&data.query) {
+            data.selection_index
+        } else {
+            data.matches[data.selection_index].index
+        };
+        line_at(&data.chunks, global_index).map(str::to_owned)
+    }
+
+    pub(crate) fn clear_matches(&self, version: usize) {
+        let mut data = self.data();
+        if self.search_version.load(Ordering::SeqCst) != version {
+            return;
+        }
+        data.matches = Arc::new(Vec::new());
+        data.match_count = 0;
+        data.selection_index = 0;
+        drop(data);
+        self.touch_ui();
+    }
+
+    pub(crate) fn publish_matches(&self, version: usize, matches: Vec<MatchedPath>, count: usize) {
+        let mut data = self.data();
+        if self.search_version.load(Ordering::SeqCst) != version {
+            return;
+        }
+        data.match_count = count;
+        data.matches = Arc::new(matches);
+        data.selection_index = 0;
+        drop(data);
+        self.touch_ui();
+    }
+
+    pub(crate) fn append_chunk(&self, chunk: Vec<String>, repaint: bool) {
+        if chunk.is_empty() {
+            return;
+        }
+
+        let mut data = self.data();
+        data.loaded_len = data.loaded_len.saturating_add(chunk.len());
+        data.total_len = data.total_len.max(data.loaded_len);
+        data.chunks.push(Arc::new(chunk));
+        if query_has_terms(&data.query) {
+            self.invalidate_search(&mut data);
+        }
+        drop(data);
+        if repaint {
+            self.touch_ui();
+        }
+    }
+
+    pub(crate) fn replace_chunks(&self, chunks: Chunks) {
+        let total_len = chunks.iter().map(|chunk| chunk.len()).sum();
+        let mut data = self.data();
+        data.chunks = chunks;
+        data.total_len = total_len;
+        data.loaded_len = total_len;
+        data.selection_index = 0;
+        if query_has_terms(&data.query) {
+            self.invalidate_search(&mut data);
+        }
+        drop(data);
+        self.touch_ui();
+    }
+
+    pub(crate) fn reset_chunks(&self) {
+        let mut data = self.data();
+        data.chunks.clear();
+        data.total_len = 0;
+        data.loaded_len = 0;
+        data.selection_index = 0;
+        if query_has_terms(&data.query) {
+            self.invalidate_search(&mut data);
+        }
+        drop(data);
+        self.touch_ui();
+    }
+}
+
+fn result_count(data: &StateData) -> usize {
+    if !query_has_terms(&data.query) {
+        data.loaded_len
+    } else {
+        data.matches.len()
+    }
+}
+
+fn query_has_terms(query: &str) -> bool {
+    query.split_whitespace().next().is_some()
+}
+
+fn line_at(chunks: &[Arc<Vec<String>>], global_index: usize) -> Option<&str> {
+    let mut base = 0usize;
+    for chunk in chunks {
+        let next = base.saturating_add(chunk.len());
+        if global_index < next {
+            return chunk.get(global_index - base).map(String::as_str);
+        }
+        base = next;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_previous_segment_handles_path_and_space_separators() {
+        let state = State::new(Vec::new(), 0, 0);
+
+        state.update_query(|query| query.push_str("/home/lewis/projects"));
+        state.delete_previous_segment();
+        assert_eq!(state.view_snapshot().query, "/home/lewis/");
+
+        state.update_query(|query| query.push_str("search term"));
+        state.delete_previous_segment();
+        assert_eq!(state.view_snapshot().query, "/home/lewis/search ");
+    }
+
+    #[test]
+    fn source_changes_invalidate_matches_before_replacing_paths() {
+        let state = State::new(vec![Arc::new(vec!["old".to_string()])], 1, 1);
+        state.update_query(|query| query.push_str("old"));
+        let version = state.search_version();
+        state.publish_matches(
+            version,
+            vec![MatchedPath {
+                index: 0,
+                indices: Vec::new(),
+            }],
+            1,
+        );
+
+        state.replace_chunks(vec![Arc::new(vec!["new".to_string()])]);
+
+        let snapshot = state.view_snapshot();
+        assert!(snapshot.matches.is_empty());
+        assert_eq!(snapshot.match_count, 0);
+        assert!(state.selected_path().is_none());
+    }
+
+    #[test]
+    fn stale_searches_cannot_publish_results() {
+        let state = State::new(Vec::new(), 0, 0);
+        let stale_version = state.search_version();
+        state.update_query(|query| query.push_str("new query"));
+
+        state.publish_matches(
+            stale_version,
+            vec![MatchedPath {
+                index: 0,
+                indices: Vec::new(),
+            }],
+            1,
+        );
+
+        assert!(state.view_snapshot().matches.is_empty());
+    }
+
+    #[test]
+    fn whitespace_only_queries_keep_the_unfiltered_source_visible() {
+        let state = State::new(vec![Arc::new(vec!["path".to_string()])], 1, 1);
+        state.update_query(|query| query.push_str("   "));
+
+        let snapshot = state.view_snapshot();
+        assert!(!snapshot.is_searching());
+        assert_eq!(state.selected_path().as_deref(), Some("path"));
+    }
 }

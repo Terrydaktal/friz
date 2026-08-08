@@ -1,7 +1,52 @@
-// 1. CLI ARGUMENT PARSER
 use std::time::Duration;
 
-use crate::display::{parse_ls_colors, LsColors};
+#[derive(Clone)]
+pub(crate) struct LsColors {
+    pub(crate) patterns: Vec<(String, String)>,
+    pub(crate) directory: String,
+    pub(crate) symlink: String,
+    pub(crate) executable: String,
+}
+
+pub(crate) fn parse_ls_colors() -> LsColors {
+    let mut colors = LsColors {
+        patterns: Vec::new(),
+        directory: "01;34".to_string(),
+        symlink: "01;36".to_string(),
+        executable: "01;32".to_string(),
+    };
+    if let Ok(spec) = std::env::var("LS_COLORS") {
+        for entry in spec.split(':') {
+            let Some((key, value)) = entry.split_once('=') else {
+                continue;
+            };
+            if !value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b';')
+            {
+                continue;
+            }
+            if key.starts_with('*') {
+                colors.patterns.push((key.to_string(), value.to_string()));
+            } else {
+                match key {
+                    "di" => colors.directory = value.to_string(),
+                    "ln" if value != "target" => colors.symlink = value.to_string(),
+                    "ex" => colors.executable = value.to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    colors
+}
+
+fn parse_height_percent(value: &str) -> Option<f32> {
+    let percent = value.trim_end_matches('%').parse::<f32>().ok()?;
+    percent
+        .is_finite()
+        .then(|| (percent / 100.0).clamp(0.0, 1.0))
+}
 
 #[derive(Clone)]
 pub(crate) struct AppConfig {
@@ -35,15 +80,11 @@ pub(crate) fn parse_args() -> AppConfig {
             config.reverse = true;
         } else if arg.starts_with("--height=") {
             if let Some(val) = arg.strip_prefix("--height=") {
-                if let Ok(pct) = val.trim_end_matches('%').parse::<f32>() {
-                    config.height_percent = Some(pct / 100.0);
-                }
+                config.height_percent = parse_height_percent(val);
             }
         } else if arg == "--height" {
             if let Some(val) = args.next() {
-                if let Ok(pct) = val.trim_end_matches('%').parse::<f32>() {
-                    config.height_percent = Some(pct / 100.0);
-                }
+                config.height_percent = parse_height_percent(&val);
             }
         } else if arg.starts_with("--header=") {
             config.header = Some(arg.strip_prefix("--header=").unwrap().to_string());
@@ -76,4 +117,17 @@ pub(crate) fn parse_args() -> AppConfig {
         }
     }
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn height_percent_is_finite_and_bounded() {
+        assert_eq!(parse_height_percent("40%"), Some(0.4));
+        assert_eq!(parse_height_percent("150"), Some(1.0));
+        assert_eq!(parse_height_percent("-10%"), Some(0.0));
+        assert_eq!(parse_height_percent("NaN"), None);
+    }
 }
