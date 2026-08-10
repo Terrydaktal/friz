@@ -1,7 +1,30 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-pub(crate) type Chunks = Vec<Arc<Vec<String>>>;
+use fuzzy_rank::path::bulk::PreparedBulkPath;
+use rayon::prelude::*;
+
+pub(crate) type Chunks = Vec<Arc<Vec<SourcePath>>>;
+
+pub(crate) struct SourcePath {
+    path: String,
+    prepared: PreparedBulkPath,
+}
+
+impl SourcePath {
+    pub(crate) fn new(path: String) -> Self {
+        let prepared = PreparedBulkPath::new(&path);
+        Self { path, prepared }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn prepared(&self) -> &PreparedBulkPath {
+        &self.prepared
+    }
+}
 
 pub(crate) struct MatchedPath {
     pub(crate) index: usize,
@@ -22,6 +45,7 @@ pub(crate) struct State {
     data: Mutex<StateData>,
     ui_version: AtomicUsize,
     search_version: AtomicUsize,
+    source_version: AtomicUsize,
 }
 
 pub(crate) struct ViewSnapshot {
@@ -45,10 +69,14 @@ impl ViewSnapshot {
 }
 
 impl State {
-    pub(crate) fn new(chunks: Chunks, total_len: usize, loaded_len: usize) -> Self {
+    pub(crate) fn new(
+        raw_chunks: Vec<Arc<Vec<String>>>,
+        total_len: usize,
+        loaded_len: usize,
+    ) -> Self {
         Self {
             data: Mutex::new(StateData {
-                chunks,
+                chunks: prepare_chunks(raw_chunks),
                 total_len,
                 loaded_len,
                 query: String::new(),
@@ -58,6 +86,7 @@ impl State {
             }),
             ui_version: AtomicUsize::new(1),
             search_version: AtomicUsize::new(1),
+            source_version: AtomicUsize::new(1),
         }
     }
 
@@ -80,9 +109,13 @@ impl State {
         }
     }
 
-    pub(crate) fn search_snapshot(&self) -> (String, Chunks) {
+    pub(crate) fn search_snapshot(&self) -> (String, Chunks, usize) {
         let data = self.data();
-        (data.query.clone(), data.chunks.clone())
+        (
+            data.query.clone(),
+            data.chunks.clone(),
+            self.source_version.load(Ordering::Relaxed),
+        )
     }
 
     pub(crate) fn search_version(&self) -> usize {
@@ -194,10 +227,12 @@ impl State {
             return;
         }
 
+        let prepared_chunk = prepare_chunk(chunk);
         let mut data = self.data();
-        data.loaded_len = data.loaded_len.saturating_add(chunk.len());
+        data.loaded_len = data.loaded_len.saturating_add(prepared_chunk.len());
         data.total_len = data.total_len.max(data.loaded_len);
-        data.chunks.push(Arc::new(chunk));
+        data.chunks.push(prepared_chunk);
+        self.source_version.fetch_add(1, Ordering::SeqCst);
         if query_has_terms(&data.query) {
             self.invalidate_search(&mut data);
         }
@@ -207,13 +242,15 @@ impl State {
         }
     }
 
-    pub(crate) fn replace_chunks(&self, chunks: Chunks) {
-        let total_len = chunks.iter().map(|chunk| chunk.len()).sum();
+    pub(crate) fn replace_chunks(&self, raw_chunks: Vec<Arc<Vec<String>>>) {
+        let total_len = raw_chunks.iter().map(|chunk| chunk.len()).sum();
+        let prepared_chunks = prepare_chunks(raw_chunks);
         let mut data = self.data();
-        data.chunks = chunks;
+        data.chunks = prepared_chunks;
         data.total_len = total_len;
         data.loaded_len = total_len;
         data.selection_index = 0;
+        self.source_version.fetch_add(1, Ordering::SeqCst);
         if query_has_terms(&data.query) {
             self.invalidate_search(&mut data);
         }
@@ -227,12 +264,28 @@ impl State {
         data.total_len = 0;
         data.loaded_len = 0;
         data.selection_index = 0;
+        self.source_version.fetch_add(1, Ordering::SeqCst);
         if query_has_terms(&data.query) {
             self.invalidate_search(&mut data);
         }
         drop(data);
         self.touch_ui();
     }
+}
+
+fn prepare_chunks(raw_chunks: Vec<Arc<Vec<String>>>) -> Chunks {
+    raw_chunks
+        .into_par_iter()
+        .map(|chunk| {
+            let paths =
+                Arc::try_unwrap(chunk).unwrap_or_else(|chunk| chunk.iter().cloned().collect());
+            prepare_chunk(paths)
+        })
+        .collect()
+}
+
+fn prepare_chunk(chunk: Vec<String>) -> Arc<Vec<SourcePath>> {
+    Arc::new(chunk.into_iter().map(SourcePath::new).collect())
 }
 
 fn result_count(data: &StateData) -> usize {
@@ -247,12 +300,12 @@ fn query_has_terms(query: &str) -> bool {
     query.split_whitespace().next().is_some()
 }
 
-fn line_at(chunks: &[Arc<Vec<String>>], global_index: usize) -> Option<&str> {
+fn line_at(chunks: &[Arc<Vec<SourcePath>>], global_index: usize) -> Option<&str> {
     let mut base = 0usize;
     for chunk in chunks {
         let next = base.saturating_add(chunk.len());
         if global_index < next {
-            return chunk.get(global_index - base).map(String::as_str);
+            return chunk.get(global_index - base).map(SourcePath::path);
         }
         base = next;
     }

@@ -34,19 +34,16 @@ pub(crate) fn run() -> io::Result<()> {
         .source_command
         .as_deref()
         .and_then(source::detect_unearth_index_source);
-    let initial_preview = optimized_unearth_source
+    let initial_snapshot = optimized_unearth_source
         .as_ref()
-        .and_then(source::unearth_snapshot_preview);
-    let initial_total_len = initial_preview
-        .as_ref()
-        .map_or(0, |preview| preview.total_len);
-    let initial_paths = initial_preview.map_or_else(Vec::new, |preview| preview.paths);
-    let initial_loaded_len = initial_paths.len();
-    let initial_chunks = if initial_paths.is_empty() {
-        Vec::new()
-    } else {
-        vec![Arc::new(initial_paths)]
-    };
+        .and_then(source::unearth_snapshot);
+    let (initial_chunks, initial_total_len, initial_loaded_len) = initial_snapshot.map_or_else(
+        || (Vec::new(), 0, 0),
+        |snapshot| {
+            let loaded_len = snapshot.total_len;
+            (snapshot.chunks, snapshot.total_len, loaded_len)
+        },
+    );
     let input_source = if live_source.is_none()
         && refresh_once_source.is_none()
         && optimized_unearth_source.is_none()

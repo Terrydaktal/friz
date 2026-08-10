@@ -23,10 +23,11 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
   a clean watcher covering the requested root serves current SQLite rows, while
   an absent, stopped, dirty, or non-covering watcher causes a filesystem scan.
 - Friz does not inspect watcher tables, SQLite, manifests, or deltas. For `-H`
-  sources it reads the versioned Unearth snapshot header and first 128 matching
-  path records for an immediate count and visible preview. Unearth exclusively
-  owns watcher coverage and persistence policy; its watched-index query or
-  fallback scan remains the authoritative candidate source.
+  sources it validates and loads the complete versioned Unearth snapshot before
+  accepting input, so the first query searches a complete cached generation.
+  Unearth exclusively owns watcher coverage and persistence policy; its
+  watched-index query or fallback scan remains the authoritative candidate
+  source and atomically replaces stale snapshot data.
 - The first authoritative Unearth result set is buffered in `20,000`-path chunks
   and published atomically. The picker therefore keeps the advertised count and
   then switches directly to the exact final count instead of visibly counting
@@ -34,6 +35,15 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 - Parallel search with `rayon`, retaining a bounded ranked prefix for interactive
   navigation instead of sorting the entire matching corpus. The match count remains
   exact even though only the best `256` results are retained in memory.
+- Source records prepare their normalized path and depth once. Each query first
+  applies a cheap exact/ordered-compound candidate gate, then runs the full
+  `fuzzy_rank::path::bulk` ranking only for candidates that can match. When the
+  query is extended, Friz reuses the previous query's candidate index set and
+  narrows it instead of rescanning the complete source. Broad single-term
+  queries use fuzzy-rank's allocation-light equivalent rank path.
+- Authoritative source chunks are prepared in parallel before their atomic
+  publication, so normalization of a multi-million-path refresh does not become
+  a serial preview-to-full-result delay.
 - In-place terminal rendering with both default and `--reverse` layouts.
 - Control characters in paths, headers, and queries are escaped before display
   so candidate text cannot inject terminal commands. The original selected line
@@ -64,7 +74,7 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 - `src/app.rs`: Application orchestration, source worker startup, terminal event loop, and input routing.
 - `src/config.rs`: CLI argument parsing, application configuration, and `LS_COLORS` settings.
 - `src/search.rs`: Parallel query execution, bounded top-K ranking, cancellation checks, and match-index calculation.
-- `src/source.rs`: Stdin/command ingestion, live refreshes, Unearth detection, and snapshot previews.
+- `src/source.rs`: Stdin/command ingestion, live refreshes, Unearth detection, and complete snapshot loading.
 - `src/state.rs`: Coherent shared state, query editing, selection, and versioned render/search snapshots.
 - `src/ui.rs`: Terminal lifecycle, bounded layout, safe path rendering, metadata styling, `LS_COLORS`, and OSC-8 links.
 
@@ -119,15 +129,17 @@ Note: header parsing is currently `--header=<text>` form.
 ## Pipeline Order
 1. Parse CLI flags.
 2. Open `/dev/tty` for interactive input/output while preserving piped `stdin` or launching `--source`.
-3. Load an available matching snapshot count and 128-path preview, then convert
-   optimized Unearth `--index` source commands to `--index-if-watched`,
-   preserving all filters and the requested root.
+3. Validate and load an available matching snapshot in full, then convert
+   optimized Unearth `--index` source commands to `--index-if-watched`, preserving
+   all filters and the requested root.
 4. Reader thread buffers command output in `source.rs` into chunk storage, then publishes the
    complete set atomically. Unearth queries its live index when a clean watcher
    covers the root or scans the filesystem when it does not.
 5. Requested periodic source refreshes rerun the same authoritative command and
    atomically replace the picker candidates after ingestion.
-6. Search thread recomputes matches when query/data versions change.
+6. Search thread builds one `BulkQuery`, narrows a compatible cached candidate
+   set when possible, applies the cheap candidate gate, and computes full bulk
+   ranks only for surviving paths.
 7. Render loop updates the TUI when state version changes.
 8. On `Enter`, print the selected line and clean up terminal state.
 
@@ -137,11 +149,11 @@ Note: header parsing is currently `--header=<text>` form.
   versions retain lock-free repaint checks and hot-loop cancellation.
 - Friz deliberately has no direct dependency on Unearth's SQLite schema.
   `--index-if-watched` is the authoritative candidate integration API; the
-  stable snapshot header and first records provide only the startup preview.
+  stable snapshot provides a complete initial cached generation.
 - The UI tracks advertised source count separately from loaded record count.
-  Empty-query navigation is bounded by loaded records, while the first frame can
-  display the cached `total/total` count and preview paths immediately. The
-  atomic source publish replaces both with authoritative current data.
+  A snapshot is published only after all advertised records validate, while the
+  atomic authoritative source publish replaces both paths and counts with current
+  data.
 - Search aborts stale work using atomic generation checks, including periodic
   checks while scanning large chunks. Source replacement invalidates old matches
   before new paths become selectable.
