@@ -1,119 +1,114 @@
 use crate::state::{Chunks, MatchedPath, State};
-use fuzzy_rank::path::bulk;
+use fuzzy_rank::core::TopK;
+use fuzzy_rank::path::literal::bulk;
 use rayon::prelude::*;
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 const SEARCH_RESULT_LIMIT: usize = 256;
 const SEARCH_ABORT_CHECK_INTERVAL: usize = 256;
 
 pub(crate) fn spawn(state_search: Arc<State>, highlight_matches: bool) {
     thread::spawn(move || {
-        let mut last_search_version = 0;
+        let mut last_search_version = state_search.search_version_relaxed();
         let mut cache = SearchCache::default();
 
         loop {
-            thread::sleep(Duration::from_millis(5));
+            state_search.wait_for_search(last_search_version);
+            let current_version = state_search.search_version_relaxed();
+            last_search_version = current_version;
 
-            let current_version = state_search.search_version();
-            if current_version != last_search_version {
-                last_search_version = current_version;
+            let (query, chunks, source_version) = state_search.search_snapshot();
+            let terms: Vec<String> = query.split_whitespace().map(|s| s.to_lowercase()).collect();
 
-                let (query, chunks, source_version) = state_search.search_snapshot();
-                let terms: Vec<String> =
-                    query.split_whitespace().map(|s| s.to_lowercase()).collect();
+            if terms.is_empty() {
+                cache = SearchCache::default();
+                state_search.clear_matches(current_version);
+                continue;
+            }
 
-                if terms.is_empty() {
-                    cache = SearchCache::default();
-                    state_search.clear_matches(current_version);
-                    continue;
+            let bulk_query = bulk::BulkQuery::new(&terms);
+            let previous_candidates = cache
+                .is_prefix_of(&query, source_version)
+                .then_some(&cache.candidates);
+
+            let state_search_par = Arc::clone(&state_search);
+
+            let offsets = chunk_offsets(&chunks);
+
+            let chunk_matches: Vec<(TopK<RankedMatch<'_>>, usize, Vec<u32>)> = chunks
+                .par_iter()
+                .enumerate()
+                .filter_map(|(chunk_idx, chunk)| {
+                    if state_search_par.search_version_relaxed() != current_version {
+                        return None;
+                    }
+
+                    let mut top = TopK::new(SEARCH_RESULT_LIMIT);
+                    let mut match_count = 0;
+                    let mut matching_indices = Vec::new();
+
+                    let candidate_indices =
+                        previous_candidates.and_then(|candidates| candidates.get(chunk_idx));
+                    let indices = candidate_indices
+                        .map_or_else(|| 0..chunk.len(), |indices| 0..indices.len());
+
+                    for candidate_idx in indices {
+                        let item_idx = candidate_indices
+                            .map_or(candidate_idx, |indices| indices[candidate_idx] as usize);
+                        if item_idx % SEARCH_ABORT_CHECK_INTERVAL == 0
+                            && state_search_par.search_version_relaxed() != current_version
+                        {
+                            break;
+                        }
+
+                        let line = &chunk[item_idx];
+                        if let Some(rank) = bulk::exact_match_prepared(
+                            line.path(),
+                            line.prepared(),
+                            &bulk_query,
+                            0.0,
+                        ) {
+                            match_count += 1;
+                            matching_indices.push(item_idx as u32);
+                            top.push(RankedMatch {
+                                rank,
+                                index: offsets[chunk_idx].saturating_add(item_idx),
+                            });
+                        }
+                    }
+                    Some((top, match_count, matching_indices))
+                })
+                .collect();
+
+            if state_search.search_version_relaxed() == current_version {
+                let mut top = TopK::new(SEARCH_RESULT_LIMIT);
+                let mut match_count: usize = 0;
+                let mut matching_indices = Vec::with_capacity(chunks.len());
+                for (chunk_top, chunk_count, chunk_indices) in chunk_matches {
+                    top = top.merge(chunk_top);
+                    match_count = match_count.saturating_add(chunk_count);
+                    matching_indices.push(chunk_indices);
                 }
-
-                let bulk_query = bulk::BulkQuery::new(&terms);
-                let previous_candidates = cache
-                    .is_prefix_of(&query, source_version)
-                    .then_some(&cache.candidates);
-
-                let state_search_par = Arc::clone(&state_search);
-
-                let offsets = chunk_offsets(&chunks);
-
-                let chunk_matches: Vec<(RankedTopK<'_>, usize, Vec<usize>)> = chunks
-                    .par_iter()
-                    .enumerate()
-                    .filter_map(|(chunk_idx, chunk)| {
-                        if state_search_par.search_version_relaxed() != current_version {
-                            return None;
-                        }
-
-                        let mut top = RankedTopK::new(SEARCH_RESULT_LIMIT);
-                        let mut match_count = 0;
-                        let mut matching_indices = Vec::new();
-
-                        let candidate_indices =
-                            previous_candidates.and_then(|candidates| candidates.get(chunk_idx));
-                        let indices = candidate_indices
-                            .map_or_else(|| 0..chunk.len(), |indices| 0..indices.len());
-
-                        for candidate_idx in indices {
-                            let item_idx = candidate_indices
-                                .map_or(candidate_idx, |indices| indices[candidate_idx]);
-                            if item_idx % SEARCH_ABORT_CHECK_INTERVAL == 0
-                                && state_search_par.search_version_relaxed() != current_version
-                            {
-                                break;
-                            }
-
-                            let line = &chunk[item_idx];
-                            if let Some(rank) = bulk::exact_match_prepared(
-                                line.path(),
-                                line.prepared(),
-                                &bulk_query,
-                                0.0,
-                            ) {
-                                match_count += 1;
-                                matching_indices.push(item_idx);
-                                top.push(RankedMatch {
-                                    rank,
-                                    index: offsets[chunk_idx].saturating_add(item_idx),
-                                });
-                            }
-                        }
-                        Some((top, match_count, matching_indices))
+                let new_matches = top
+                    .into_sorted()
+                    .into_iter()
+                    .map(|matched| MatchedPath {
+                        index: matched.index,
+                        indices: if highlight_matches {
+                            match_indices(matched.rank.path, &terms)
+                        } else {
+                            Vec::new()
+                        },
                     })
                     .collect();
-
-                if state_search.search_version() == current_version {
-                    let mut top = RankedTopK::new(SEARCH_RESULT_LIMIT);
-                    let mut match_count: usize = 0;
-                    let mut matching_indices = Vec::with_capacity(chunks.len());
-                    for (chunk_top, chunk_count, chunk_indices) in chunk_matches {
-                        top = top.merge(chunk_top);
-                        match_count = match_count.saturating_add(chunk_count);
-                        matching_indices.push(chunk_indices);
-                    }
-                    let new_matches = top
-                        .into_sorted()
-                        .into_iter()
-                        .map(|matched| MatchedPath {
-                            index: matched.index,
-                            indices: if highlight_matches {
-                                match_indices(matched.rank.path, &terms)
-                            } else {
-                                Vec::new()
-                            },
-                        })
-                        .collect();
-                    cache = SearchCache {
-                        query,
-                        source_version,
-                        candidates: matching_indices,
-                    };
-                    state_search.publish_matches(current_version, new_matches, match_count);
-                }
+                cache = SearchCache {
+                    query,
+                    source_version,
+                    candidates: matching_indices,
+                };
+                state_search.publish_matches(current_version, new_matches, match_count);
             }
         }
     });
@@ -123,7 +118,7 @@ pub(crate) fn spawn(state_search: Arc<State>, highlight_matches: bool) {
 struct SearchCache {
     query: String,
     source_version: usize,
-    candidates: Vec<Vec<usize>>,
+    candidates: Vec<Vec<u32>>,
 }
 
 impl SearchCache {
@@ -201,71 +196,23 @@ impl RankedMatch<'_> {
     }
 }
 
-struct WorstFirst<'a>(RankedMatch<'a>);
-
-impl PartialEq for WorstFirst<'_> {
+impl PartialEq for RankedMatch<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.0.compare(&other.0).is_eq()
+        self.compare(other).is_eq()
     }
 }
 
-impl Eq for WorstFirst<'_> {}
+impl Eq for RankedMatch<'_> {}
 
-impl PartialOrd for WorstFirst<'_> {
+impl PartialOrd for RankedMatch<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for WorstFirst<'_> {
+impl Ord for RankedMatch<'_> {
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.0.compare(&other.0)
-    }
-}
-
-struct RankedTopK<'a> {
-    limit: usize,
-    heap: BinaryHeap<WorstFirst<'a>>,
-}
-
-impl<'a> RankedTopK<'a> {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            heap: BinaryHeap::with_capacity(limit),
-        }
-    }
-
-    fn push(&mut self, candidate: RankedMatch<'a>) {
-        if self.limit == 0 {
-            return;
-        }
-        if self.heap.len() < self.limit {
-            self.heap.push(WorstFirst(candidate));
-        } else if candidate.compare(&self.heap.peek().expect("non-empty top-k heap").0)
-            == CmpOrdering::Less
-        {
-            self.heap.pop();
-            self.heap.push(WorstFirst(candidate));
-        }
-    }
-
-    fn merge(mut self, other: Self) -> Self {
-        debug_assert_eq!(self.limit, other.limit);
-        for candidate in other.heap {
-            self.push(candidate.0);
-        }
-        self
-    }
-
-    fn into_sorted(self) -> Vec<RankedMatch<'a>> {
-        let mut matches = self
-            .heap
-            .into_iter()
-            .map(|entry| entry.0)
-            .collect::<Vec<_>>();
-        matches.sort_unstable_by(|left, right| left.compare(right));
-        matches
+        self.compare(other)
     }
 }
 
@@ -292,7 +239,7 @@ mod tests {
             .collect::<Vec<_>>();
         fully_sorted.sort_unstable_by(|left, right| left.compare(right));
 
-        let mut top = RankedTopK::new(2);
+        let mut top = TopK::new(2);
         for (index, path) in paths.iter().enumerate() {
             if let Some(rank) = bulk::exact_match(path, &keywords, 0.0) {
                 top.push(RankedMatch { rank, index });

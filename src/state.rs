@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use fuzzy_rank::path::bulk::PreparedBulkPath;
+use fuzzy_rank::path::literal::bulk::PreparedBulkPath;
 use rayon::prelude::*;
 
 pub(crate) type Chunks = Vec<Arc<Vec<SourcePath>>>;
@@ -46,6 +46,7 @@ pub(crate) struct State {
     ui_version: AtomicUsize,
     search_version: AtomicUsize,
     source_version: AtomicUsize,
+    search_wakeup: (Mutex<()>, Condvar),
 }
 
 pub(crate) struct ViewSnapshot {
@@ -87,6 +88,7 @@ impl State {
             ui_version: AtomicUsize::new(1),
             search_version: AtomicUsize::new(1),
             source_version: AtomicUsize::new(1),
+            search_wakeup: (Mutex::new(()), Condvar::new()),
         }
     }
 
@@ -118,12 +120,23 @@ impl State {
         )
     }
 
+    pub(crate) fn search_version_relaxed(&self) -> usize {
+        self.search_version.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn search_version(&self) -> usize {
         self.search_version.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn search_version_relaxed(&self) -> usize {
-        self.search_version.load(Ordering::Relaxed)
+    pub(crate) fn wait_for_search(&self, version: usize) {
+        let (lock, wakeup) = &self.search_wakeup;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while self.search_version.load(Ordering::Relaxed) == version {
+            guard = wakeup
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
 
     pub(crate) fn ui_version(&self) -> usize {
@@ -138,7 +151,14 @@ impl State {
         data.matches = Arc::new(Vec::new());
         data.match_count = 0;
         data.selection_index = 0;
-        self.search_version.fetch_add(1, Ordering::SeqCst);
+        let wake_guard = self
+            .search_wakeup
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.search_version.fetch_add(1, Ordering::Release);
+        self.search_wakeup.1.notify_one();
+        drop(wake_guard);
     }
 
     pub(crate) fn update_query(&self, update: impl FnOnce(&mut String)) {

@@ -5,7 +5,7 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 
 ## Current Behavior
 - Case-insensitive exact path matching and ranking through
-  `fuzzy_rank::path::bulk`.
+  `fuzzy_rank::path::literal::bulk`.
 - Query terms match literally in path order. Compact terms can reconstruct
   ordered path tokens, so `geminipackages` matches `gemini-cli/packages`.
 - Progressive ingestion of large inputs in `20,000`-line chunks.
@@ -37,7 +37,7 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
   exact even though only the best `256` results are retained in memory.
 - Source records prepare their normalized path and depth once. Each query first
   applies a cheap exact/ordered-compound candidate gate, then runs the full
-  `fuzzy_rank::path::bulk` ranking only for candidates that can match. When the
+  `fuzzy_rank::path::literal::bulk` ranking only for candidates that can match. When the
   query is extended, Friz reuses the previous query's candidate index set and
   narrows it instead of rescanning the complete source. Broad single-term
   queries use fuzzy-rank's allocation-light equivalent rank path.
