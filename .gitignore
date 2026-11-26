@@ -1,2 +1,6 @@
 /target
 /.codex
+
+# Generated application build versions.
+/.app-version/
+/build-support/__pycache__/
