@@ -45,6 +45,7 @@ pub(crate) struct State {
     data: Mutex<StateData>,
     ui_version: AtomicUsize,
     search_version: AtomicUsize,
+    search_abort_version: AtomicUsize,
     source_version: AtomicUsize,
     search_wakeup: (Mutex<()>, Condvar),
 }
@@ -57,6 +58,14 @@ pub(crate) struct ViewSnapshot {
     pub(crate) total_len: usize,
     pub(crate) loaded_len: usize,
     pub(crate) match_count: usize,
+}
+
+pub(crate) struct SearchSnapshot {
+    pub(crate) query: String,
+    pub(crate) chunks: Chunks,
+    pub(crate) source_version: usize,
+    pub(crate) version: usize,
+    pub(crate) abort_version: usize,
 }
 
 impl ViewSnapshot {
@@ -87,6 +96,7 @@ impl State {
             }),
             ui_version: AtomicUsize::new(1),
             search_version: AtomicUsize::new(1),
+            search_abort_version: AtomicUsize::new(1),
             source_version: AtomicUsize::new(1),
             search_wakeup: (Mutex::new(()), Condvar::new()),
         }
@@ -111,17 +121,23 @@ impl State {
         }
     }
 
-    pub(crate) fn search_snapshot(&self) -> (String, Chunks, usize) {
+    pub(crate) fn search_snapshot(&self) -> SearchSnapshot {
         let data = self.data();
-        (
-            data.query.clone(),
-            data.chunks.clone(),
-            self.source_version.load(Ordering::Relaxed),
-        )
+        SearchSnapshot {
+            query: data.query.clone(),
+            chunks: data.chunks.clone(),
+            source_version: self.source_version.load(Ordering::Relaxed),
+            version: self.search_version_relaxed(),
+            abort_version: self.search_abort_version_relaxed(),
+        }
     }
 
     pub(crate) fn search_version_relaxed(&self) -> usize {
         self.search_version.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn search_abort_version_relaxed(&self) -> usize {
+        self.search_abort_version.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -147,7 +163,7 @@ impl State {
         self.ui_version.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn invalidate_search(&self, data: &mut StateData) {
+    fn invalidate_search(&self, data: &mut StateData, abort_in_progress: bool) {
         data.matches = Arc::new(Vec::new());
         data.match_count = 0;
         data.selection_index = 0;
@@ -156,6 +172,9 @@ impl State {
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if abort_in_progress {
+            self.search_abort_version.fetch_add(1, Ordering::Relaxed);
+        }
         self.search_version.fetch_add(1, Ordering::Release);
         self.search_wakeup.1.notify_one();
         drop(wake_guard);
@@ -164,7 +183,7 @@ impl State {
     pub(crate) fn update_query(&self, update: impl FnOnce(&mut String)) {
         let mut data = self.data();
         update(&mut data.query);
-        self.invalidate_search(&mut data);
+        self.invalidate_search(&mut data, true);
         drop(data);
         self.touch_ui();
     }
@@ -252,9 +271,8 @@ impl State {
         data.loaded_len = data.loaded_len.saturating_add(prepared_chunk.len());
         data.total_len = data.total_len.max(data.loaded_len);
         data.chunks.push(prepared_chunk);
-        self.source_version.fetch_add(1, Ordering::SeqCst);
         if query_has_terms(&data.query) {
-            self.invalidate_search(&mut data);
+            self.invalidate_search(&mut data, false);
         }
         drop(data);
         if repaint {
@@ -266,30 +284,32 @@ impl State {
         let total_len = raw_chunks.iter().map(|chunk| chunk.len()).sum();
         let prepared_chunks = prepare_chunks(raw_chunks);
         let mut data = self.data();
-        data.chunks = prepared_chunks;
+        let old_chunks = std::mem::replace(&mut data.chunks, prepared_chunks);
         data.total_len = total_len;
         data.loaded_len = total_len;
         data.selection_index = 0;
         self.source_version.fetch_add(1, Ordering::SeqCst);
         if query_has_terms(&data.query) {
-            self.invalidate_search(&mut data);
+            self.invalidate_search(&mut data, true);
         }
         drop(data);
         self.touch_ui();
+        drop(old_chunks);
     }
 
     pub(crate) fn reset_chunks(&self) {
         let mut data = self.data();
-        data.chunks.clear();
+        let old_chunks = std::mem::take(&mut data.chunks);
         data.total_len = 0;
         data.loaded_len = 0;
         data.selection_index = 0;
         self.source_version.fetch_add(1, Ordering::SeqCst);
         if query_has_terms(&data.query) {
-            self.invalidate_search(&mut data);
+            self.invalidate_search(&mut data, true);
         }
         drop(data);
         self.touch_ui();
+        drop(old_chunks);
     }
 }
 

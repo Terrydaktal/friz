@@ -25,6 +25,7 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 - Friz does not inspect watcher tables, SQLite, manifests, or deltas. For `-H`
   sources it validates and loads the complete versioned Unearth snapshot before
   accepting input, so the first query searches a complete cached generation.
+  File and directory filters skip excluded snapshot rows without allocating path strings.
   Unearth exclusively owns watcher coverage and persistence policy; its
   watched-index query or fallback scan remains the authoritative candidate
   source and atomically replaces stale snapshot data.
@@ -35,12 +36,11 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
 - Parallel search with `rayon`, retaining a bounded ranked prefix for interactive
   navigation instead of sorting the entire matching corpus. The match count remains
   exact even though only the best `256` results are retained in memory.
-- Source records prepare their normalized path and depth once. Each query first
-  applies a cheap exact/ordered-compound candidate gate, then runs the full
-  `fuzzy_rank::path::literal::bulk` ranking only for candidates that can match. When the
-  query is extended, Friz reuses the previous query's candidate index set and
-  narrows it instead of rescanning the complete source. Broad single-term
-  queries use fuzzy-rank's allocation-light equivalent rank path.
+- Source records prepare their normalized path and depth once. Friz ranks paths
+  with `fuzzy_rank::path::literal::bulk`. Query extensions reuse a conservative
+  candidate set that includes partial compounds which can become matches on the
+  next keystroke. For an unchanged query, an append scans the new chunks and
+  merges their counts and top results with the previous search.
 - Authoritative source chunks are prepared in parallel before their atomic
   publication, so normalization of a multi-million-path refresh does not become
   a serial preview-to-full-result delay.

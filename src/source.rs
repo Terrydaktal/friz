@@ -359,7 +359,7 @@ fn snapshot_kind_matches(source: &UnearthIndexSource, kind: u8) -> bool {
 }
 
 pub(crate) fn read_unearth_snapshot(
-    mut reader: impl Read,
+    mut reader: impl BufRead,
     source: &UnearthIndexSource,
 ) -> Option<UnearthSnapshot> {
     if !source.include_hidden {
@@ -403,16 +403,25 @@ pub(crate) fn read_unearth_snapshot(
         if path_len > MAX_SNAPSHOT_PATH_BYTES {
             return None;
         }
+        if !snapshot_kind_matches(source, kind[0]) {
+            let mut left = path_len;
+            while left > 0 {
+                let available = reader.fill_buf().ok()?.len().min(left);
+                if available == 0 {
+                    return None;
+                }
+                reader.consume(available);
+                left -= available;
+            }
+            continue;
+        }
         let mut path = vec![0u8; path_len];
         reader.read_exact(&mut path).ok()?;
-        if snapshot_kind_matches(source, kind[0]) {
-            local_batch.push(String::from_utf8(path).ok()?);
-            loaded_len = loaded_len.checked_add(1)?;
-            if local_batch.len() >= CHUNK_SIZE {
-                chunks.push(Arc::new(local_batch));
-                local_batch =
-                    Vec::with_capacity(CHUNK_SIZE.min(total_len.saturating_sub(loaded_len)));
-            }
+        local_batch.push(String::from_utf8(path).ok()?);
+        loaded_len = loaded_len.checked_add(1)?;
+        if local_batch.len() >= CHUNK_SIZE {
+            chunks.push(Arc::new(local_batch));
+            local_batch = Vec::with_capacity(CHUNK_SIZE.min(total_len.saturating_sub(loaded_len)));
         }
     }
     if !local_batch.is_empty() {
@@ -560,7 +569,8 @@ mod tests {
         snapshot.extend_from_slice(&13u32.to_le_bytes());
         snapshot.extend_from_slice(b"/example/dir/");
 
-        let snapshot = read_unearth_snapshot(&snapshot[..], &source).expect("complete snapshot");
+        let reader = BufReader::with_capacity(3, &snapshot[..]);
+        let snapshot = read_unearth_snapshot(reader, &source).expect("complete snapshot");
         assert_eq!(snapshot.total_len, 1);
         assert_eq!(snapshot.chunks.len(), 1);
         assert_eq!(snapshot.chunks[0].as_slice(), ["/example/dir/"]);
@@ -603,6 +613,12 @@ mod tests {
         snapshot.extend_from_slice(b"/example/file.txt");
 
         assert!(read_unearth_snapshot(&snapshot[..], &source).is_none());
+        let dirs_only = UnearthIndexSource {
+            dirs_only: true,
+            ..source
+        };
+        let truncated = &snapshot[..snapshot.len() - 1];
+        assert!(read_unearth_snapshot(truncated, &dirs_only).is_none());
     }
 
     #[test]
