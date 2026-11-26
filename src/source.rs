@@ -290,6 +290,37 @@ pub(crate) fn detect_unearth_index_source(command: &[String]) -> Option<UnearthI
     })
 }
 
+/// Rewrite an Unearth source for a database-free invocation. This is used by
+/// the phone/Termux mode; desktop Friz keeps its existing indexed-source path.
+pub(crate) fn force_unearth_live_command(command: &mut Option<Vec<String>>) {
+    let Some(command) = command else {
+        return;
+    };
+    let Some(executable) = command.first() else {
+        return;
+    };
+    if Path::new(executable)
+        .file_name()
+        .is_none_or(|name| name != "unearth")
+    {
+        return;
+    }
+    let mut rewritten = Vec::with_capacity(command.len() + 1);
+    rewritten.push(command[0].clone());
+    let mut has_live = false;
+    for argument in command.iter().skip(1) {
+        match argument.as_str() {
+            "--index" | "--index-if-watched" | "--index-binary" => {}
+            "--live" | "--no-index" => has_live = true,
+            _ => rewritten.push(argument.clone()),
+        }
+    }
+    if !has_live {
+        rewritten.insert(1, "--live".to_string());
+    }
+    *command = rewritten;
+}
+
 fn normalize_unearth_root(root: &str) -> String {
     let expanded = if root == "~" {
         std::env::var_os("HOME").map(PathBuf::from)
@@ -524,6 +555,24 @@ mod tests {
         let source = detect_unearth_index_source(&command).expect("watched Unearth source");
 
         assert_eq!(watched_unearth_command(&source), command);
+    }
+
+    #[test]
+    fn force_live_rewrites_indexed_unearth_command() {
+        let mut command = Some(vec![
+            "unearth".to_string(),
+            "--index".to_string(),
+            "*".to_string(),
+            "-F".to_string(),
+            "/sdcard".to_string(),
+        ]);
+
+        force_unearth_live_command(&mut command);
+
+        assert_eq!(
+            command.unwrap(),
+            vec!["unearth", "--live", "*", "-F", "/sdcard"]
+        );
     }
 
     #[test]

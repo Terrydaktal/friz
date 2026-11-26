@@ -22,6 +22,10 @@ It reads candidate lines from `stdin`, uses `/dev/tty` for interaction, and prin
   Unearth indexed sources are transparently invoked with `--index-if-watched`:
   a clean watcher covering the requested root serves current SQLite rows, while
   an absent, stopped, dirty, or non-covering watcher causes a filesystem scan.
+- `--live-only` (alias: `--no-index`) rewrites an Unearth `--source` command to
+  `--live`, removes indexed-source optimisation, and guarantees that Friz's
+  phone/Termux source path does not create or read SQLite databases. Desktop
+  indexed mode remains unchanged when this option is omitted.
 - Friz does not inspect watcher tables, SQLite, manifests, or deltas. For `-H`
   sources it validates and loads the complete versioned Unearth snapshot before
   accepting input, so the first query searches a complete cached generation.
@@ -102,6 +106,7 @@ unearth --index-refresh /mnt/data
 friz --reverse --header="Select path" --source unearth --index "*" -d -H --color=never /mnt/data
 friz --reverse --refresh-source-once --header="Select path" --source unearth --index "*" -d -H --color=never /mnt/data
 friz --reverse --live-source --header="Select path" --source unearth --index "*" -d -H --color=never /mnt/data
+friz --reverse --refresh-source-once --live-only --header="Select path" --source unearth --index "*" -d -H --color=never /sdcard/Android/data
 friz --reverse --highlight-match --hyperlink --source unearth --index "*" -d -H --color=never /mnt/data
 ```
 
@@ -114,6 +119,8 @@ friz --reverse --highlight-match --hyperlink --source unearth --index "*" -d -H 
 - `--live-source`: refresh `--source` every 5 seconds and replace the candidate list. Unearth indexed sources repeat the watched-index-or-scan decision each time.
 - `--refresh-source-once`: perform one authoritative initial source read and stop. It takes precedence if combined with a periodic refresh option. For Unearth indexed sources this uses the watched index when clean and otherwise scans immediately.
 - `--source-refresh-ms <N>` or `--source-refresh-ms=<N>`: set live source reload interval.
+- `--live-only` or `--no-index`: force an Unearth source to use live traversal
+  and suppress SQLite/index access. Intended for standalone Android builds.
 - `--source <command> [args...]`: launch a command and use its stdout as the candidate stream.
 
 Note: header parsing is currently `--header=<text>` form.
@@ -129,9 +136,10 @@ Note: header parsing is currently `--header=<text>` form.
 ## Pipeline Order
 1. Parse CLI flags.
 2. Open `/dev/tty` for interactive input/output while preserving piped `stdin` or launching `--source`.
-3. Validate and load an available matching snapshot in full, then convert
-   optimized Unearth `--index` source commands to `--index-if-watched`, preserving
-   all filters and the requested root.
+3. Validate and load an available matching snapshot in full. In normal desktop
+   mode, convert optimized Unearth `--index` source commands to
+   `--index-if-watched`; with `--live-only`, rewrite them to `--live` and use
+   ordinary filesystem traversal instead.
 4. Reader thread buffers command output in `source.rs` into chunk storage, then publishes the
    complete set atomically. Unearth queries its live index when a clean watcher
    covers the root or scans the filesystem when it does not.

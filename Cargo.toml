@@ -3,10 +3,14 @@ name = "friz"
 version = "0.1.2"
 edition = "2021"
 
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
 fuzzy-rank = { path = "../fuzzy-rank" }
 crossterm = "0.29.0"
-tikv-jemallocator = "0.6.1"
+tikv-jemallocator = { version = "0.6.1", optional = true }
 libc = "0.2"
 rayon = "1.11.0"
 

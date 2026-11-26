@@ -57,6 +57,8 @@ pub(crate) struct AppConfig {
     pub(crate) highlight_match: bool,
     pub(crate) ls_colors: LsColors,
     pub(crate) source_command: Option<Vec<String>>,
+    /// Force an Unearth source to use live traversal without its SQLite index.
+    pub(crate) live_only: bool,
     pub(crate) source_refresh: Option<Duration>,
     pub(crate) source_refresh_once: bool,
 }
@@ -70,6 +72,7 @@ pub(crate) fn parse_args() -> AppConfig {
         highlight_match: false,
         ls_colors: parse_ls_colors(),
         source_command: None,
+        live_only: false,
         source_refresh: None,
         source_refresh_once: false,
     };
@@ -94,6 +97,8 @@ pub(crate) fn parse_args() -> AppConfig {
             config.highlight_match = true;
         } else if arg == "--live-source" {
             config.source_refresh = Some(Duration::from_millis(5000));
+        } else if arg == "--live-only" || arg == "--no-index" {
+            config.live_only = true;
         } else if arg == "--refresh-source-once" {
             config.source_refresh_once = true;
         } else if arg == "--source-refresh-ms" {

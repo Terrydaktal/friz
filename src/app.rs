@@ -14,7 +14,10 @@ use crate::state::State;
 use crate::ui;
 
 pub(crate) fn run() -> io::Result<()> {
-    let app_config = config::parse_args();
+    let mut app_config = config::parse_args();
+    if app_config.live_only {
+        source::force_unearth_live_command(&mut app_config.source_command);
+    }
 
     let tty_in = File::open("/dev/tty")?;
     let tty_out_file = File::options().write(true).open("/dev/tty")?;
